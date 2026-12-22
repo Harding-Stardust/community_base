@@ -26,7 +26,7 @@ I try to have a low cognitive load. "What matters is the amount of confusion dev
 import community_base; print("\n".join([wrapper.replace("_idaapi_","") for wrapper in dir(community_base) if wrapper.startswith("_idaapi_")]))
 ```
 - Cancel scripts that take too long. You can copy the the string "abort.ida" into the clipboard and within 10 seconds, the script will stop. Check out ```_check_if_long_running_script_should_abort()``` for implementation
-- Fast execution when your script is done. All the type checks cost time, ```fast_execution(True)``` turns them off at runtime (or set the environment variable COMMUNITY_BASE_FAST_EXECUTION=1 before IDA starts)
+- Fast execution when your script is done. All the type checks cost time, ```fast_execution(True)``` turns them off at runtime (or set the environment variable COMMUNITY_BASE_FAST_EXECUTION=1 before IDA starts). Use ```with fast_but_unsafe():``` to only do it for one slow loop
 - Easy bug reporting. See the function ```bug_report()```
 - Get some good links to helpful resources. See the function ```links()```
 - when developing, it's nice to have a fast and easy way to reload the script and all it's dependencies, see the function ```reload_python_module()```
@@ -77,7 +77,7 @@ Read more: <https://hex-rays.com/blog/igors-tip-of-the-week-33-idas-user-directo
 
 from __future__ import annotations
 
-__version__ = "2026-12-22 15:00:00"
+__version__ = "2026-12-22 20:00:00"
 __author__ = "Harding"
 __description__ = __doc__
 __copyright__ = "Copyright 2026"
@@ -107,9 +107,10 @@ import ctypes as _ctypes
 import importlib.util as _importlib_util
 import importlib.machinery as _importlib_machinery
 import json as _json # TODO: Change to json5?
-from typing import Union, List, Dict, Tuple, Any, Optional, Callable, Set, Literal, TYPE_CHECKING
+from typing import Union, List, Dict, Tuple, Any, Optional, Callable, Iterator, Set, Literal, TYPE_CHECKING
 from types import ModuleType, FrameType
 from dataclasses import dataclass as _dataclass
+from contextlib import contextmanager as _contextmanager
 import inspect as _inspect
 _missing_imports: List[str] = []
 try:
@@ -596,6 +597,32 @@ def fast_execution(arg_enable: bool) -> None:
     _G_FAST_EXECUTION = arg_enable
     log_print(f"Fast execution {l_state_text}, swapped {l_swapped} references", arg_type="INFO")
     return
+
+@_contextmanager
+def fast_but_unsafe() -> Iterator[None]:
+    ''' Fast execution for a part of a script, e.g. a slow loop. Unsafe means that the types of arguments and return values are NOT checked inside the with block.
+    When the block ends, fast execution goes back to what it was before, also if the block raised an exception or was stopped with "abort.ida".
+
+    e.g.
+    with cb.fast_but_unsafe():
+        for l_ea in l_addresses:
+            cb.is_code(l_ea)
+
+    Put it around the loop and never inside it, one switch on and off takes about as long as what you win on 100 calls.
+    It is OK to use it inside another fast_but_unsafe(), then the inner one does nothing.
+
+    OBS! The switch is global while the block runs, see fast_execution()
+    OBS! Calling fast_but_unsafe() without "with" does nothing.
+    OBS! This function has no @validate_call on purpose, it must work the same in both modes.
+
+    @return A context manager, there is nothing to use after "as"
+    '''
+    l_old_state: bool = _G_FAST_EXECUTION
+    if not l_old_state: fast_execution(True)
+    try:
+        yield
+    finally:
+        if _G_FAST_EXECUTION != l_old_state: fast_execution(l_old_state) # The check avoids a log line when there is nothing to restore
 
 def _swap_validated_functions(arg_map: Dict[Callable, Callable]) -> int:
     ''' Internal function for fast_execution(). No @validate_call on purpose, it swaps those functions.
@@ -9257,6 +9284,36 @@ def _test_fast_execution(arg_debug: bool = False) -> bool:
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_fast_but_unsafe(arg_debug: bool = False) -> bool:
+    ''' Tests: fast_but_unsafe() turns fast execution on inside the with block and always goes back to the old state: normal end, nested, exception and when it already was on
+
+    @return True if all checks are OK, False otherwise
+    '''
+    l_old_state: bool = _G_FAST_EXECUTION
+    res = True
+    try:
+        for l_state in (False, True):
+            fast_execution(l_state)
+            with fast_but_unsafe():
+                res &= _test_check(f"On inside the block (was {l_state})", _G_FAST_EXECUTION and is_code in _g_raw_to_validated, _G_FAST_EXECUTION, arg_debug)
+                with fast_but_unsafe():
+                    res &= _test_check(f"On inside the nested block (was {l_state})", _G_FAST_EXECUTION, _G_FAST_EXECUTION, arg_debug)
+                res &= _test_check(f"Still on after the nested block (was {l_state})", _G_FAST_EXECUTION, _G_FAST_EXECUTION, arg_debug)
+            res &= _test_check(f"Restored to {l_state}", _G_FAST_EXECUTION == l_state and (is_code in _g_raw_to_validated) == l_state, _G_FAST_EXECUTION, arg_debug)
+
+            l_exception_text: str = ""
+            try:
+                with fast_but_unsafe():
+                    raise RuntimeError("test")
+            except RuntimeError as exc:
+                l_exception_text = str(exc)
+            res &= _test_check(f"The exception is not hidden (was {l_state})", l_exception_text == "test", l_exception_text, arg_debug)
+            res &= _test_check(f"Restored to {l_state} after an exception", _G_FAST_EXECUTION == l_state, _G_FAST_EXECUTION, arg_debug)
+    finally:
+        fast_execution(l_old_state)
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_hex_parse(arg_debug: bool = False) -> bool:
     ''' Tests: hex_parse() on the different kinds of input it understands. The regexps are easy to break.
 
@@ -9973,6 +10030,7 @@ def _test_all(arg_slow_mode: bool = False, arg_coverage: bool = False, arg_debug
                         '_test_dump_to_disk_uses_arguments': _test_dump_to_disk_uses_arguments,
                         '_test_decompile_many': _test_decompile_many,
                         '_test_fast_execution': _test_fast_execution,
+                        '_test_fast_but_unsafe': _test_fast_but_unsafe,
                         '_test_hex_parse': _test_hex_parse,
                         '_test_int_to_str_dict_from_module': _test_int_to_str_dict_from_module,
                         '_test_demangle_string': _test_demangle_string,
