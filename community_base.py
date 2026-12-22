@@ -77,7 +77,7 @@ Read more: <https://hex-rays.com/blog/igors-tip-of-the-week-33-idas-user-directo
 
 from __future__ import annotations
 
-__version__ = "2026-11-22 01:21:00"
+__version__ = "2026-12-22 15:00:00"
 __author__ = "Harding"
 __description__ = __doc__
 __copyright__ = "Copyright 2026"
@@ -101,6 +101,7 @@ import time as _time
 import platform as _platform
 from datetime import datetime as _datetime
 from datetime import timezone as _timezone
+from urllib.parse import quote_plus as _quote_plus
 import logging as _logging
 import ctypes as _ctypes
 import importlib.util as _importlib_util
@@ -160,6 +161,11 @@ else:
         @return The validated function, or the raw function if fast execution is on
         '''
         def _decorator(arg_inner_function: Callable) -> Callable:
+            ''' Registers the raw function and the validated function as a pair, see validate_call()
+
+            @param arg_inner_function The function that has the decorator @validate_call(...)
+            @return The validated function, or the raw function if fast execution is turned on
+            '''
             l_validated: Callable = _pydantic_validate_call(**arg_kwargs)(arg_inner_function)
             if "<locals>" not in getattr(arg_inner_function, "__qualname__", ""): # Local functions are recreated on every call, remembering them would leak memory
                 _g_validated_to_raw[l_validated] = arg_inner_function
@@ -202,7 +208,7 @@ import ida_xref as _ida_xref # type: ignore[import-untyped]
 import idautils as _idautils # type: ignore[import-untyped]
 import ida_diskio as _ida_diskio # type: ignore[import-untyped]
 try: # ida_lumina was adding in IDA 9.3
-    import ida_lumina as _ida_lumina # type: ignore[import-untyped, import-not-found] 
+    import ida_lumina as _ida_lumina # type: ignore[import-untyped, import-not-found]
 except ImportError:
     _ida_lumina = None  # Not available in this IDA version/edition
 try: # ida_license was adding in IDA 9.5
@@ -219,7 +225,7 @@ if _G_QT_IS_AVAILABLE:
     except ImportError:
         try:
             from PyQt5.QtWidgets import QApplication, QWidget, QMainWindow # type: ignore[import-untyped, import-not-found]
-        except NotImplementedError:
+        except (ImportError, NotImplementedError): # ImportError: neither PySide6 nor PyQt5 is installed, NotImplementedError: IDA 9.2+ refuses PyQt5. The library works without Qt
             _G_QT_IS_AVAILABLE = False
 
 BufferType = Union[str, bytes, bytearray, List[str], List[bytes], List[bytearray]]
@@ -476,6 +482,9 @@ _g_logger.propagate = False
 def _timestamped_line(arg_str: str) -> str:
     ''' Add a timestamp at the beginning of the line
      e.g. 2024-12-31 13:59:59 This is the string I send in as argument
+
+     @param arg_str The text
+     @return The text with the timestamp first
     '''
     return _time.strftime(_G_DEFAULT_TIME_FORMAT, _datetime.timetuple(_datetime.now())) + " " + arg_str
 
@@ -603,7 +612,11 @@ def _swap_validated_functions(arg_map: Dict[Callable, Callable]) -> int:
     @return Number of references that were swapped
     '''
     def _partner(arg_value: Any) -> Any:
-        ''' The partner of arg_value in arg_map, or None. Some objects are not hashable, they are never in the map '''
+        ''' The partner of arg_value in arg_map, or None. Some objects are not hashable, they are never in the map
+
+        @param arg_value Any object, usually a function
+        @return The partner, None if there is none
+        '''
         if not callable(arg_value): return None # Only functions are in the map, don't hash data objects
         try:
             return arg_map.get(arg_value)
@@ -611,13 +624,22 @@ def _swap_validated_functions(arg_map: Dict[Callable, Callable]) -> int:
             return None
 
     def _swapped_property(arg_property: property) -> Optional[property]:
-        ''' A new property with fget/fset/fdel swapped, or None if none of them is in arg_map '''
+        ''' A new property with fget/fset/fdel swapped, or None if none of them is in arg_map
+
+        @param arg_property The property to copy
+        @return The new property, None if nothing should be swapped
+        '''
         l_fget, l_fset, l_fdel = (_partner(arg_property.fget), _partner(arg_property.fset), _partner(arg_property.fdel))
         if l_fget is None and l_fset is None and l_fdel is None: return None
         return property(fget=l_fget or arg_property.fget, fset=l_fset or arg_property.fset, fdel=l_fdel or arg_property.fdel, doc=arg_property.__doc__)
 
     def _swap_attributes(arg_class: Any, arg_names: List[str]) -> int:
-        ''' Swaps the given attribute names in arg_class.__dict__ (not inherited ones). arg_class can also be an instance '''
+        ''' Swaps the given attribute names in arg_class.__dict__ (not inherited ones). arg_class can also be an instance
+
+        @param arg_class The class (or instance) to change
+        @param arg_names The names of the attributes to look at
+        @return The number of attributes that were swapped
+        '''
         l_count: int = 0
         l_class_dict: Optional[Any] = getattr(arg_class, "__dict__", None) # Some patched objects have no __dict__ (e.g. a property whose __doc__ was set)
         if l_class_dict is None: return 0
@@ -672,15 +694,19 @@ def _int_to_str_dict_from_module(arg_module: Union[ModuleType, str], arg_regexp:
 
         @param arg_module The module to find the values in
         @param arg_regexp Regexp to find the enum prefix
+        @return Dict[value: int, name: str]
     '''
     l_module: ModuleType = _sys.modules[arg_module] if isinstance(arg_module, str) else arg_module
-    return {getattr(l_module, key): key for key in dir(l_module) if _re.fullmatch(arg_regexp, key) and isinstance(getattr(l_module, key), int)}
+    return {getattr(l_module, l_key): l_key for l_key in dir(l_module) if _re.fullmatch(arg_regexp, l_key) and isinstance(getattr(l_module, l_key), int)}
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _dict_swap_key_and_value(arg_dict: Dict[Any, Any]) -> Dict[Any, Any]:
     ''' Used to swap the key and the value.
     e.g. int_to_str = _int_to_str_dict_from_module(ida_ua, 'o_.*') # -> {0: 'o_void', 1: 'o_reg', 2: 'o_mem', 3: 'o_phrase', 4: 'o_displ', 5: 'o_imm',  6: 'o_far',  7: 'o_near', ... }
     str_to_int = _dict_swap_key_and_value(int_to_str) # -> {'o_void': 0, 'o_reg': 1, 'o_mem': 2, 'o_phrase': 3, 'o_displ': 4, 'o_imm': 5, 'o_far': 6, 'o_near': 7, ... }
+
+    @param arg_dict The dict to swap, it is not changed. If many keys have the same value, then the last one wins
+    @return A new dict where the old values are the keys
     '''
     res = {}
     for k,v in arg_dict.items():
@@ -736,6 +762,9 @@ def links(arg_open_browser_at_official_python_docs: bool = False) -> Dict[str, D
     ''' Various information to help you develop your own scripts.
 
         Read more: <https://python.docs.hex-rays.com/>
+
+        @param arg_open_browser_at_official_python_docs Set to True to also open the official IDA Python docs in the web browser
+        @return A dict with the keys: links, abbreviations and batch_mode. Every value is a dict
     '''
     res = {}
     res["links"] = _g_links
@@ -749,10 +778,32 @@ def links(arg_open_browser_at_official_python_docs: bool = False) -> Dict[str, D
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _official_python_doc_url(arg_function: Callable) -> str:
-    ''' Create an URL to the IDA Python docs '''
+    ''' Create an URL to the IDA Python docs
+
+    @param arg_function A function in one of IDA's modules, e.g. ida_kernwin.open_url
+    @return The URL
+    '''
     l_module: str = arg_function.__module__
     l_function: str =  arg_function.__name__
     return f"{_g_links['official_python_documentation']}/{l_module}/index.html#{l_module}.{l_function}"
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _find_urls(arg_text: str) -> List[str]:
+    ''' Internal function. Find all URLs in a text, e.g. a docstring. Punctuation after the URL is not a part of it: "(see https://example.com/a)." --> "https://example.com/a"
+
+    @param arg_text The text to look in
+    @return The URLs in the same order as in the text. They always start with http:// or https:// so they can never start a program ("www.example.com" --> "https://www.example.com")
+    '''
+    # OBS! Keep this regexp simple (no nested repetitions). The regexp I had before needed more than 10 seconds for "http://a(" + 24 letters and twice as long for every letter after that
+    l_url_regex: str = r"(?i)\b(?:https?://|www\d{0,3}\.|[a-z0-9.\-]{1,253}\.[a-z]{2,4}/)[^\s<>\"`«»“”‘’]+"
+    res: List[str] = []
+    for l_url in _re.findall(l_url_regex, arg_text):
+        log_print(f"Possible URL: {l_url}", False) # Only checks if the user wants to abort
+        while l_url and (l_url[-1] in ".,:;!?'[{(" or (l_url[-1] in ")]}" and l_url.count(l_url[-1]) > l_url.count({")": "(", "]": "[", "}": "{"}[l_url[-1]]))): # Keep the last ) in e.g. https://en.wikipedia.org/wiki/NOP_(code)
+            l_url = l_url[:-1]
+        if not l_url: continue
+        res.append(l_url if _re.match(r"(?i)https?://", l_url) else "https://" + l_url)
+    return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def open_url(arg_text_blob_with_urls_in_it_or_function: Union[str, Callable]) -> None:
@@ -761,14 +812,15 @@ def open_url(arg_text_blob_with_urls_in_it_or_function: Union[str, Callable]) ->
 
         ida_kernwin.open_url docs: <https://python.docs.hex-rays.com/ida_kernwin/index.html#ida_kernwin.open_url>
         Replacement for ida_kernwin.open_url()
+
+        @param arg_text_blob_with_urls_in_it_or_function Any text, or a function (then the docstring of the function is used). See _find_urls() for what counts as an URL
     '''
     if isinstance(arg_text_blob_with_urls_in_it_or_function, str):
-        l_url_regex: str = r"(?i)\b((?:https?://|www\d{0,3}[.]|[a-z0-9.\-]+[.][a-z]{2,4}/)(?:[^\s()<>]+|\(([^\s()<>]+|(\([^\s()<>]+\)))*\))+(?:\(([^\s()<>]+|(\([^\s()<>]+\)))*\)|[^\s`!()\[\]{};:'\".,<>?«»“”‘’]))" # https://www.geeksforgeeks.org/python-check-url-string/
-        urls = _re.findall(l_url_regex, arg_text_blob_with_urls_in_it_or_function)
-        if not urls:
+        l_urls: List[str] = _find_urls(arg_text_blob_with_urls_in_it_or_function)
+        if not l_urls:
             log_print(f"No URLs found in '{arg_text_blob_with_urls_in_it_or_function}'", arg_type="ERROR")
-        for url in urls:
-            _ida_kernwin.open_url(url[0])
+        for l_url in l_urls:
+            _ida_kernwin.open_url(l_url)
         return
 
     # Check the docstring
@@ -836,8 +888,8 @@ def bug_report(arg_bug_description: str, arg_module_to_blame: Union[str, ModuleT
     l_bug_report["python_version"] = _sys.version
     l_bug_report["os_version"] = f"{_platform.uname().system} {_platform.uname().version} {_platform.uname().machine}"
     l_bug_report["datetime"] = _timestamped_line("").strip()
-    for key, value in input_file._as_dict().items():
-        l_bug_report["input_file_" + key] = value
+    for l_key, l_value in input_file._as_dict().items():
+        l_bug_report["input_file_" + l_key] = l_value
     l_bug_report["bug_description"] = arg_bug_description
 
     l_bug_report_as_str = _json.dumps(l_bug_report, ensure_ascii=False, indent=4, default=str)
@@ -857,13 +909,19 @@ def bug_report(arg_bug_description: str, arg_module_to_blame: Union[str, ModuleT
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _dict_sort(arg_dict: Dict, arg_sort_by_value: bool = False, arg_descending: bool = False) -> Dict:
-    ''' Internal function. Returns a new sorted dictionary, can sort by value and can sort ascending or descending '''
+    ''' Internal function. Returns a new sorted dictionary, can sort by value and can sort ascending or descending
+
+    @param arg_dict The dict to sort, it is not changed
+    @param arg_sort_by_value Set to True to sort by the value, default is to sort by the key
+    @param arg_descending Set to True to get the largest first
+    @return A new dict with the items in the sorted order
+    '''
     res = {}
     if arg_sort_by_value:
         res = dict(sorted(arg_dict.items(), key=lambda item: item[1])) # Sort by value ( lower -> higher )
     else:
-        _list = sorted(arg_dict.items())
-        for _t in _list:
+        l_list = sorted(arg_dict.items())
+        for _t in l_list:
             res[_t[0]] = _t[1]
 
     if arg_descending:
@@ -872,13 +930,18 @@ def _dict_sort(arg_dict: Dict, arg_sort_by_value: bool = False, arg_descending: 
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def ida_version() -> int:
-    ''' Returns the version of IDA currently running. e.g. 8.4 --> 840, 9.0 --> 900, 9.2 --> 920, 9.4 --> 940 '''
+    ''' Returns the version of IDA currently running. e.g. 8.4 --> 840, 9.0 --> 900, 9.2 --> 920, 9.4 --> 940
+
+    @return The version as major * 100 + minor * 10
+    '''
     return _ida_pro.IDA_SDK_VERSION
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def ida_user_dir() -> str:
     ''' Returns the path IDA is using as base when it looks for user files
      Read more <https://hex-rays.com/blog/igors-tip-of-the-week-33-idas-user-directory-idausr>
+
+     @return The path, e.g. "C:\\Users\\<user>\\AppData\\Roaming\\Hex-Rays\\IDA Pro"
     '''
     return _ida_diskio.get_user_idadir()
 
@@ -886,6 +949,8 @@ def ida_user_dir() -> str:
 def ida_plugin_dirs() -> List[str]:
     ''' Returns a list of directories where IDA looks for plugins
     For more info, see <https://hex-rays.com/blog/igors-tip-of-the-week-103-sharing-plugins-between-ida-installs>
+
+    @return The full paths of the plugin directories
     '''
     return _ida_diskio.get_ida_subdirs("plugins")
 
@@ -896,6 +961,8 @@ def ida_is_in_gui_mode() -> bool:
     ida.exe (normal mode with GUI) --> True
     ida.exe -A -Smy_script.py (before the GUI is painted) --> True
     ida_domain (lib-mode) --> False
+
+    @return True if there is a GUI, otherwise False
     '''
     # TODO: Hex-Rays tell us to use os.environ.get("IDA_IS_INTERACTIVE")=="1"? see https://community.hex-rays.com/t/how-to-check-if-idapythonrc-py-is-running-in-ida-pro-or-idalib/297
     return _ida_kernwin.is_idaq()
@@ -908,6 +975,8 @@ def ida_is_running_in_batch_mode() -> bool:
     ida.exe (normal mode with GUI) --> False
     ida.exe -A -Smy_script.py (before the GUI is painted) --> True
     ida_domain (lib-mode) --> True
+
+    @return True if we are running in batch mode, otherwise False
     '''
     return _bool(_ida_kernwin.cvar.batch)
 
@@ -918,6 +987,8 @@ def ida_arguments() -> List[str]:
 
     You can then use this function to parse your own arguments. Useful in batch mode
     OBS! Cannot be used in ida_domain mode
+
+    @return All arguments, the first one is the path to IDA. ["<<< invalid arguments >>>"] if they can't be read
     '''
     # TODO: Delete this function?
     # TODO: check idc.ARGV? idc.ARGV is writeable, maybe use that?
@@ -937,9 +1008,13 @@ def ida_config(arg_key: str, arg_value: str) -> bool:
     Replacement for ida_idp.process_config_directive()
 
     [Read more at Hex-Rays blog](https://hex-rays.com/blog/igors-tip-of-the-week-116-ida-startup-files)
+
+    @param arg_key The name of the setting, upper or lower case does not matter. e.g. "PACK_DATABASE"
+    @param arg_value The new value as text. e.g. "YES" or "2"
+    @return True if the setting was sent to IDA, False if the value is not allowed. OBS! IDA does not tell us if it knows the setting, so True does not mean that it exists
     '''
     arg_key = arg_key.upper()
-    arg_value = arg_value.upper()
+    if arg_value.upper() in ("YES", "NO", "TRUE", "FALSE"): arg_value = arg_value.upper() # Only the keywords, other values (e.g. a path or an encoding name) can be case sensitive
 
     if "STACK" in arg_key and ("POINTER" in arg_key or "OFFSET" in arg_key): # Options -> General -> Disassembly -> Disassembly line parts -> Stack pointer
         _ = _ida_ida.inf_set_prefix_show_stack(_bool(arg_value))
@@ -995,6 +1070,11 @@ def ida_exit(arg_exit_code: int = 0,
     and <https://hex-rays.com/blog/igors-tip-of-the-week-116-ida-startup-files>
 
     Read more at [the official docs](https://python.docs.hex-rays.com/ida_idp/index.html#ida_idp.process_config_directive)
+
+    @param arg_exit_code The exit code of the IDA process, 0 means OK
+    @param arg_save_database Save the IDB before we exit
+    @param arg_compress_database Compress the IDB, takes more time but gives a smaller file
+    @param arg_collect_garbage Remove unused space in the IDB, takes more time but gives a smaller file
     '''
     # TODO: Check how this plays with ida_domain
     # TODO: Can I take a memory snapshot in case we are in a live debugging session?
@@ -1013,13 +1093,19 @@ def ida_exit(arg_exit_code: int = 0,
 def _idaapi_get_ida_notepad_text() -> str:
     ''' Wrapper around ida_nalt.get_ida_notepad_text() that actually honors the type hints.
     Read more in [the official docs](https://python.docs.hex-rays.com/ida_nalt/index.html#ida_nalt.get_ida_notepad_text)
+
+    @return The text, empty string if there is no text
     '''
     return _ida_nalt.get_ida_notepad_text() or ""
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def notepad_text(arg_text: Optional[str] = None) -> str:
     ''' IDA has a text field that the user can write whatever they want in.
-    This function can read and write this text field. '''
+    This function can read and write this text field.
+
+    @param arg_text The new text, it replaces all the old text. None --> only read the text
+    @return The text in the notepad (after the change)
+    '''
 
     if arg_text is not None:
         _ida_nalt.set_ida_notepad_text(str(arg_text))
@@ -1042,7 +1128,11 @@ def notepad_text(arg_text: Optional[str] = None) -> str:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _python_module_to_str(arg_module: Union[str, ModuleType, None] = None) -> str:
-    ''' Internal function. Get a Python module name from the argument. If argument is None, then return the module name of ourself '''
+    ''' Internal function. Get a Python module name from the argument. If argument is None, then return the module name of ourself
+
+    @param arg_module The module, the name of the module or None
+    @return The name of the module
+    '''
 
     return arg_module if isinstance(arg_module, str) else getattr(arg_module, '__name__', __name__)
 
@@ -1084,23 +1174,23 @@ def _python_load_module(arg_filepath: str, arg_name: Optional[str] = None) -> Op
         if not _os.path.exists(l_init_path):
             log_print(f"Directory '{arg_filepath}' is not a package (missing __init__.py)", arg_type="ERROR")
             return None
-        loader = _importlib_machinery.SourceFileLoader(arg_name, l_init_path)
+        l_loader = _importlib_machinery.SourceFileLoader(arg_name, l_init_path)
         # OBS! spec_from_file_location() and NOT spec_from_loader(origin=...), the latter does not set __file__ in the module
-        spec = _importlib_util.spec_from_file_location(arg_name, l_init_path, loader=loader, submodule_search_locations=[arg_filepath])
+        l_spec = _importlib_util.spec_from_file_location(arg_name, l_init_path, loader=l_loader, submodule_search_locations=[arg_filepath])
     else:
         if not arg_filepath.endswith(".py") or not _os.path.exists(arg_filepath): # assume it's a .py file
             log_print(f"File '{arg_filepath}' not found or not a .py file", arg_type="ERROR")
             return None
-        loader = _importlib_machinery.SourceFileLoader(arg_name, arg_filepath)
-        spec = _importlib_util.spec_from_file_location(arg_name, arg_filepath, loader=loader) # This sets __file__ in the module, spec_from_loader(origin=...) does not
+        l_loader = _importlib_machinery.SourceFileLoader(arg_name, arg_filepath)
+        l_spec = _importlib_util.spec_from_file_location(arg_name, arg_filepath, loader=l_loader) # This sets __file__ in the module, spec_from_loader(origin=...) does not
 
-    if spec is None:
+    if l_spec is None:
         log_print(f"spec is None for '{arg_filepath}'", arg_type="ERROR")
         return None
-    l_module = _importlib_util.module_from_spec(spec)
+    l_module = _importlib_util.module_from_spec(l_spec)
     _sys.modules[arg_name] = l_module # Must be registered BEFORE exec_module(), a package that does "from . import x" looks itself up in sys.modules
     try:
-        loader.exec_module(l_module)
+        l_loader.exec_module(l_module)
     except BaseException:
         _sys.modules.pop(arg_name, None) # Don't leave a half loaded module behind
         raise
@@ -1118,7 +1208,10 @@ def _python_load_module(arg_filepath: str, arg_name: Optional[str] = None) -> Op
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def ida_is_64bit() -> bool:
-    ''' Is the IDA process you are running in a 64 bit process? This function is needed for IDA 8.4 '''
+    ''' Is the IDA process you are running in a 64 bit process? This function is needed for IDA 8.4
+
+    @return True if IDA uses 64 bit addresses, otherwise False
+    '''
     return bool(_ida_idaapi.__EA64__)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -1126,6 +1219,8 @@ def _ida_DLL() -> Any: #  This used to be Union[_ctypes.CDLL, _ctypes.WinDLL] bu
     ''' Load correct version of ida.dll. Works on IDA 8.4, 9.X  Example of how to use ctypes.
 
     [Read more at Hex-Rays blog about it (OBS! Outdated!)](https://hex-rays.com/blog/calling-ida-apis-from-idapython-with-ctypes)
+
+    @return The DLL as a ctypes object, None if it could not be loaded
     '''
 
     l_bits: str = "64" if ida_is_64bit() else ""
@@ -1148,6 +1243,8 @@ def _loader_name() -> str:
     ''' Internal function. Example of how to use ctypes to call IDA C api.
     [Hex-Rays (outdated )blog about it](https://hex-rays.com/blog/calling-ida-apis-from-idapython-with-ctypes)
     [get_loader_name](https://cpp.docs.hex-rays.com/loader_8hpp.html#a9c79e47be0a36e47363409f3ce9ce6c5)
+
+    @return The name of the loader that was used for the input file, e.g. "pe"
     '''
     l_IDA_dll = _ida_DLL()
     l_buf_size: int = 0x100
@@ -1160,7 +1257,17 @@ def _loader_name() -> str:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def hex_dump(arg_ea: Union[EvaluateType, bytes, bytearray], arg_len: Optional[EvaluateType] = None, arg_width: int = 0x10, arg_unprintable_char: str = '.', arg_debug: bool = False) -> None:
-    ''' Prints the given data as <address> <byte value> <text> in the same style as IDAs hex view does '''
+    ''' Prints the given data as <address> <byte value> <text> in the same style as IDAs hex view does
+
+    @param arg_ea The address to read from, or the bytes to print
+    @param arg_len The number of bytes to print. None --> 0x10 bytes if arg_ea is an address and all bytes if arg_ea is bytes
+    @param arg_width The number of bytes on each line
+    @param arg_unprintable_char Printed instead of a byte that is not printable ASCII
+    '''
+
+    if arg_width < 1:
+        log_print(f"arg_width must be at least 1, got {arg_width}", arg_type="ERROR")
+        return
 
     l_addr: int = 0
     if isinstance(arg_ea, (bytes, bytearray)):
@@ -1168,7 +1275,7 @@ def hex_dump(arg_ea: Union[EvaluateType, bytes, bytearray], arg_len: Optional[Ev
         if l_len is None:
             log_print(f'eval_expression({arg_len}) failed', arg_type="ERROR")
             return
-        l_bytes: bytes = bytes(arg_ea[0:l_len])
+        l_bytes: bytes = bytes(arg_ea[0:max(0, l_len)])
     else:
         l_addr = address(arg_ea, arg_debug=arg_debug)
         if l_addr == _ida_idaapi.BADADDR:
@@ -1186,15 +1293,12 @@ def hex_dump(arg_ea: Union[EvaluateType, bytes, bytearray], arg_len: Optional[Ev
         l_bytes = l_bytes_temp
 
     l_temp: List[str] = []
-    digits: int = 2
-
-    l_len = len(l_bytes) if l_bytes is not None else 0x10
-    for buf_offset in range(0, l_len, arg_width):
-        s = l_bytes[buf_offset:buf_offset + arg_width]
-        hexa = ' '.join(["%0*X" % (digits, x) for x in s]) # TODO: Make more readable...
-        hexa = hexa.ljust(arg_width * (digits + 1), ' ')
-        text = ''.join([chr(x) if 0x20 <= x < 0x7F else arg_unprintable_char for x in s])
-        l_temp.append(f"{l_addr+buf_offset:08X}  {hexa}   {text}")
+    for l_offset in range(0, len(l_bytes), arg_width):
+        log_print(f"Row at offset 0x{l_offset:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
+        l_row: bytes = l_bytes[l_offset:l_offset + arg_width]
+        l_hex_text: str = " ".join(f"{l_byte:02X}" for l_byte in l_row).ljust(arg_width * 3) # 2 digits + 1 space per byte
+        l_ascii_text: str = "".join(chr(l_byte) if 0x20 <= l_byte < 0x7F else arg_unprintable_char for l_byte in l_row)
+        l_temp.append(f"{l_addr + l_offset:08X}  {l_hex_text}   {l_ascii_text}")
 
     print('\n'.join(l_temp))
     _idaapi_request_refresh()
@@ -1203,6 +1307,7 @@ def hex_dump(arg_ea: Union[EvaluateType, bytes, bytearray], arg_len: Optional[Ev
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def hex_parse(arg_list_of_strs: BufferType, arg_debug: bool = False) -> List[str]:
     ''' Parse data that can be very messed up as good as I can
+    @param arg_list_of_strs Text, a list of text lines or bytes. Addresses at the beginning of the line are removed, e.g. a hex dump from WinDbg
     @return List[hex_as_text: str]
 
     e.g.
@@ -1216,32 +1321,29 @@ def hex_parse(arg_list_of_strs: BufferType, arg_debug: bool = False) -> List[str
     l_list_of_inputs = [arg_list_of_strs] if isinstance(arg_list_of_strs, (str, bytes, bytearray)) else arg_list_of_strs
     l_list_of_strs: List[str] = []
     if isinstance(l_list_of_inputs[0], (bytes, bytearray)):
-        for line in l_list_of_inputs:
-            hex_line: str = ""
-            for b in line:
-                hex_line += f"{b:02x}"
-            l_list_of_strs.append(hex_line) # TODO: Rewrite the last 5 lines?
+        l_list_of_strs = [bytes(l_line).hex() for l_line in l_list_of_inputs] # type: ignore[arg-type] # The first item is bytes so all of them are
     else:
         l_list_of_strs = l_list_of_inputs # type: ignore[assignment] # I think this is correct but mypy does not like it
 
     log_print(f'l_list_of_strs is now: {l_list_of_strs}', arg_debug)
 
     res: List[str] = []
-    hex_byte: str = "[0-9A-F][0-9A-F]"
-    beginning_of_line: str = hex_byte + hex_byte + hex_byte + r" \s*?((?:" + hex_byte + "(?:[ -]{1,3}|$))+)"
+    l_hex_byte: str = "[0-9A-F][0-9A-F]"
+    l_beginning_of_line: str = l_hex_byte + l_hex_byte + l_hex_byte + r" \s*?((?:" + l_hex_byte + "(?:[ -]{1,3}|$))+)"
 
-    for line in l_list_of_strs:
-        line = line.strip()
-        if not line:
+    for l_line in l_list_of_strs:
+        log_print(f"Parsing a line with {len(l_line)} characters", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
+        l_line = l_line.strip()
+        if not l_line:
             continue
 
-        m = _re.findall(beginning_of_line, line, _re.IGNORECASE)
-        if len(m) == 0: # There is no "extra output from the host program" so we just parse the hex raw
-            hex_data = _re.findall(hex_byte, line, _re.IGNORECASE)
+        l_matches = _re.findall(l_beginning_of_line, l_line, _re.IGNORECASE)
+        if len(l_matches) == 0: # There is no "extra output from the host program" so we just parse the hex raw
+            l_hex_data = _re.findall(l_hex_byte, l_line, _re.IGNORECASE)
         else:
-            hex_data = _re.split(" |-", m[0].strip())
+            l_hex_data = _re.split(" |-", l_matches[0].strip())
 
-        for i in hex_data:
+        for i in l_hex_data:
             if len(i):
                 res.append(i)
 
@@ -1255,7 +1357,9 @@ def hex_parse(arg_list_of_strs: BufferType, arg_debug: bool = False) -> List[str
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _signed_hex_text(arg_expression: EvaluateType, arg_nbits: int = 0, arg_debug: bool = False) -> Optional[str]:
     ''' Easy way to get nice formatting on signed values.
+        @param arg_expression The value, see EvaluateType
         @param arg_nbits: The bit width of the variable. Since Python has no fixed bit width int types, you have to specify this. If you don't specify it, I assume it's the input_file.bits width
+        @return The value with a sign, e.g. "+0x10" or "-0x10". None if arg_expression could not be evaluated
     '''
     l_nbits = arg_nbits if arg_nbits else input_file.bits
     l_value: Optional[int] = eval_expression(arg_expression=arg_expression, arg_debug=arg_debug)
@@ -1269,7 +1373,12 @@ def _signed_hex_text(arg_expression: EvaluateType, arg_nbits: int = 0, arg_debug
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _register_info_from_index(arg_register_index: int, arg_size_in_bytes: int) -> Optional[_ida_idp.reg_info_t]:
-    ''' Internal function. Register number + size --> ida_idp.reg_info_t (also for registers that are not in registers._as_dict) '''
+    ''' Internal function. Register number + size --> ida_idp.reg_info_t (also for registers that are not in registers._as_dict)
+
+    @param arg_register_index The number of the register, e.g. ida_ua.op_t.reg
+    @param arg_size_in_bytes The size of the register, e.g. 4 --> eax and 8 --> rax
+    @return The register, None if there is no such register
+    '''
     l_reg_name: str = (_ida_idp.get_reg_name(arg_register_index, arg_size_in_bytes) or "").replace('$', '').lower() # MIPS...
     if not l_reg_name:
         return None
@@ -1284,8 +1393,10 @@ def _register_info_from_index(arg_register_index: int, arg_size_in_bytes: int) -
 def _operand_parser(arg_operand: _ida_ua.op_t, arg_instruction: Optional[_ida_ua.insn_t] = None, arg_debug: bool = False) -> Optional[dict]:
     ''' Internal function. Split the operand into a dict with info about the parts of the operand
 
+    @param arg_operand The operand, see instruction()
     @param arg_instruction The instruction the operand belongs to. On x64 this is needed to get r8-r15 right in [base + index * scale] operands,
     since the REX prefix bits are stored in the instruction and not in the operand. insn_t.operands_as_dict uses this.
+    @return The parts of the operand (which keys there are depends on the type of the operand), None if the operand is not valid
     '''
     res = {}
     if arg_operand.type == _ida_ua.o_void:
@@ -1351,7 +1462,7 @@ def _operand_parser(arg_operand: _ida_ua.op_t, arg_instruction: Optional[_ida_ua
         res['register'] = l_register if l_register is not None else l_reg_name
         return res
     else:
-        l_operand_types = _int_to_str_dict_from_module('_ida_ua', 'o_.*')
+        l_operand_types = _int_to_str_dict_from_module(_ida_ua, 'o_.*')
         log_print(f"Unknown operand type, we got 0x{arg_operand.type:x}: {l_operand_types.get(arg_operand.type, '<unknown operand type>')} which I cannot handle.", arg_type="ERROR")
         return None
     return res
@@ -1362,6 +1473,9 @@ def _hex_str_if_int(arg_in: Any, arg_debug: bool = False) -> str:
     e.g. '0x400000 (4194304) name: main'
 
         If arg_in is NOT an int, then we return str(arg_in)
+
+    @param arg_in Any object
+    @return The text, made to be used in log lines
     '''
     if not isinstance(arg_in, int) or isinstance(arg_in, bool): # bool is a subclass of int in Python, but IDA's SWIG ea_t does not accept a bool
         return str(arg_in)
@@ -1375,13 +1489,21 @@ def _hex_str_if_int(arg_in: Any, arg_debug: bool = False) -> str:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def clipboard_copy_hex_text_to_clipboard(arg_ea_start: Optional[EvaluateType] = None, arg_len: Optional[EvaluateType] = None, arg_debug: bool = False) -> None:
-    ''' The bytes in the given range are copied as hex text to the clipboard. Without arguments (None) the selected bytes are copied, see dump_to_disk() '''
+    ''' The bytes in the given range are copied as hex text to the clipboard. Without arguments (None) the selected bytes are copied, see dump_to_disk()
+
+    @param arg_ea_start The first address, None --> the start of the selection
+    @param arg_len The number of bytes, None --> the length of the selection
+    '''
     _ = dump_to_disk(arg_ea_start=arg_ea_start, arg_len=arg_len, arg_filename="|clipboard|", arg_debug=arg_debug) # "|clipboard|" --> We don't actually dump to disk
     return
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _whitespace_zapper(arg_in_string: str) -> str:
-    ''' Internal function. If there are multiple spaces in a row in the input line, they are replaced by only 1 space '''
+    ''' Internal function. If there are multiple spaces in a row in the input line, they are replaced by only 1 space
+
+    @param arg_in_string The text
+    @return The text without the extra spaces
+    '''
     res = arg_in_string
     while res != res.replace('  ', ' '):
         res = res.replace('  ', ' ')
@@ -1391,6 +1513,9 @@ def _whitespace_zapper(arg_in_string: str) -> str:
 def _lnot(arg_expression: _ida_hexrays.cexpr_t) -> _ida_hexrays.cexpr_t:
     ''' Logical NOT of expression. See <https://github.com/tmr232/idapython/blob/0028bac2975e9cfd68ce39e908d1fc923e94000b/examples/vds3.py#L94>
     a cexpr_t with "x == y" will return "x != y"
+
+    @param arg_expression The expression, it is not changed (we work on a copy)
+    @return The new expression
     '''
     return _ida_hexrays.lnot(_ida_hexrays.cexpr_t(arg_expression))
 
@@ -1398,6 +1523,7 @@ def _lnot(arg_expression: _ida_hexrays.cexpr_t) -> _ida_hexrays.cexpr_t:
 def _idaapi_request_refresh(arg_mask: int = _ida_kernwin.IWID_ALL, arg_dirty: bool = True) -> None:
     ''' Wrapper around ida_kernwin.request_refresh() and mark_builtin_widgets()
     @param arg_mask bit masks of windows. see ida_kernwin.IWID_* for windows you can ask to refresh
+    @param arg_dirty True --> the windows must be redrawn, False --> clear an earlier request
     '''
     if ida_version() >= 930:
         _ida_kernwin.mark_builtin_widgets(mask=arg_mask, dirty=arg_dirty)
@@ -1408,17 +1534,28 @@ def _idaapi_request_refresh(arg_mask: int = _ida_kernwin.IWID_ALL, arg_dirty: bo
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _idaapi_retrieve_input_file_md5() -> bytes:
-    ''' Wrapper around ida_nalt.retrieve_input_file_md5() but this we honor the type hints '''
+    ''' Wrapper around ida_nalt.retrieve_input_file_md5() but this we honor the type hints
+
+    @return The hash (16 bytes), empty bytes if it's not in the IDB
+    '''
     return _ida_nalt.retrieve_input_file_md5() or bytes()
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _idaapi_retrieve_input_file_sha256() -> bytes:
-    ''' Wrapper around ida_nalt.retrieve_input_file_sha256() but we honor the type hints '''
+    ''' Wrapper around ida_nalt.retrieve_input_file_sha256() but we honor the type hints
+
+    @return The hash (32 bytes), empty bytes if it's not in the IDB
+    '''
     return _ida_nalt.retrieve_input_file_sha256() or bytes()
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _idaapi_execute_sync(arg_callable: Callable, arg_reqf: int) -> Any:
-    ''' Wrapper around ida_kernwin.execute_sync() '''
+    ''' Wrapper around ida_kernwin.execute_sync()
+
+    @param arg_callable The function to run on the main thread, it takes no arguments
+    @param arg_reqf One of ida_kernwin.MFF_*, e.g. ida_kernwin.MFF_WRITE if the function changes the IDB
+    @return The return code from ida_kernwin.execute_sync(), -1 on error. OBS! This is not the return value from arg_callable (unless that is an int)
+    '''
     # TODO: Add the "batch" switch?
     return _ida_kernwin.execute_sync(arg_callable, arg_reqf)
 
@@ -1428,6 +1565,9 @@ def _pretty_print_size(arg_input_size: int) -> Optional[str]:
     e.g. _pretty_print_size(1231231332) --> '1.15G'
     Read more: <https://cpp.docs.hex-rays.com/group__conv.html#gab6147a3e263d08eb2b9c2439b4653526>
     Example on how to use the C api from Python.
+
+    @param arg_input_size The size in bytes
+    @return The size as text
     '''
 
     l_IDA_dll = _ida_DLL()
@@ -1441,15 +1581,22 @@ def _pretty_print_size(arg_input_size: int) -> Optional[str]:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def google(arg_search: str) -> str:
-    ''' Fast track to search '''
+    ''' Fast track to search
+
+    @param arg_search The text to search for. OBS! This is sent to google.com, so think about what you search for if your work is secret
+    @return The URL that was opened
+    '''
     l_search_engine_base: str = "https://www.google.com/search?q="
-    res = l_search_engine_base + arg_search
+    res = l_search_engine_base + _quote_plus(arg_search) # Without this, searches with & # + (e.g. "C++") are cut off or changed
     _ida_kernwin.open_url(res)
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _is_running_as_plugin() -> bool:
-    ''' Is the script running as a plugin? '''
+    ''' Is the script running as a plugin?
+
+    @return True if IDA loaded this file as a plugin, False if it was imported
+    '''
     return __name__.startswith("__plugins__")
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -1488,7 +1635,11 @@ if not _is_running_as_plugin():
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _add_link_to_docstring(arg_function: Callable, arg_link: str = "") -> None:
-    ''' If there is no link the official documentation for the given function then add a link to to the official documentation '''
+    ''' If there is no link the official documentation for the given function then add a link to to the official documentation
+
+    @param arg_function The function in IDA's module, its docstring is changed
+    @param arg_link The link to add, empty string --> make a link to the official documentation
+    '''
 
     l_docstring: str = getattr(arg_function, "__doc__") or ""
     if _g_links["official_python_documentation"] in l_docstring:
@@ -1535,7 +1686,7 @@ for _t_name, _t_function in _inspect.getmembers(_ida_dirtree, _inspect.isfunctio
 if _ida_lumina is not None:
     for _t_name, _t_function in _inspect.getmembers(_ida_lumina, _inspect.isfunction): _add_link_to_docstring(_t_function)
 if _ida_license is not None:
-    for _t_name, _t_function in _inspect.getmembers(_ida_license, _inspect.isfunction): _add_link_to_docstring(_t_function)    
+    for _t_name, _t_function in _inspect.getmembers(_ida_license, _inspect.isfunction): _add_link_to_docstring(_t_function)
 
 if hasattr(_ida_typeinf.func_type_data_t, 'set_cc'):  # set_cc was added in IDA 9.2
     _add_link_to_docstring(_ida_typeinf.func_type_data_t.set_cc, f"{_g_links['official_python_documentation']}/ida_typeinf/index.html#ida_typeinf.func_type_data_t.set_cc")
@@ -1573,7 +1724,11 @@ def _time_since(arg_timestamp_str: str, arg_now: str = "") -> str:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _hotkey_str_fixer(arg_hotkey_str: str) -> str:
-    ''' IDA is very picky on how you give the hotkey string '''
+    ''' IDA is very picky on how you give the hotkey string
+
+    @param arg_hotkey_str The hotkey as a human would write it, e.g. "Ctrl + Alt + C"
+    @return The hotkey as IDA wants it, e.g. "ctrl-alt-c"
+    '''
     return arg_hotkey_str.lower().replace('+', '-').replace(' ', '') # So very picky... >_<
 
 # @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -1601,12 +1756,13 @@ def ida_license_info(arg_delete_user_info_from_IDB: bool = False) -> Dict[str, s
     1. How to get info that is not easy to get in a real way.
     2. That your name is in every IDB, privacy warning!
     For a very extensive information about the user, see ida_license_info_ex()
-    
-    Since IDA 9.5 there is also a module named ida_license that can be used
-    
-    # TODO: Rename this since this is reading from the IDB and not the installed license
-    # TODO: Replace this with ida_license_info_ex() ? 
 
+    Since IDA 9.5 there is also a module named ida_license that can be used
+
+    # TODO: Rename this since this is reading from the IDB and not the installed license
+    # TODO: Replace this with ida_license_info_ex() ?
+
+    @param arg_delete_user_info_from_IDB Set to True to also delete the info from the IDB, see _ida_license_info_delete()
     @return {serial_number: str, name_info: str}
     '''
     if arg_delete_user_info_from_IDB:
@@ -1652,7 +1808,10 @@ def ida_license_info_ex() -> Optional[str]:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _ida_license_info_delete() -> bool:
-    ''' Deletes the user info in the IDB, if you do not want your licence info to be in the database for NEW databases then edit ida.cfg and set STORE_USER_INFO = NO '''
+    ''' Deletes the user info in the IDB, if you do not want your licence info to be in the database for NEW databases then edit ida.cfg and set STORE_USER_INFO = NO
+
+    @return True if the info was deleted, False if something failed
+    '''
 
     l_idc_return_value = _ida_expr.idc_value_t()
     _ida_expr.eval_idc_expr(l_idc_return_value, 0, "del_user_info()")
@@ -1667,6 +1826,8 @@ def _compiler_info() -> _ida_ida.compiler_info_t:
 
     Official docs: <https://cpp.docs.hex-rays.com/structcompiler__info__t.html>
     [See more at AllthingsIDA: IDAPython: Retrieving global database information](https://youtu.be/2w8LdSCPUQc?t=1369)
+
+    @return The compiler info that IDA has saved in the IDB
     '''
     res = _ida_ida.compiler_info_t() # Create empty object
     _ida_ida.inf_get_cc(res) # Fill the object with info
@@ -1678,6 +1839,8 @@ def _compiler_str() -> str:
 
     Official docs for compiler id: <https://cpp.docs.hex-rays.com/group___c_o_m_p__.html>
     [See more at AllthingsIDA: IDAPython: Retrieving global database information](https://youtu.be/2w8LdSCPUQc?t=1369)
+
+    @return The name of the compiler and how sure IDA is, e.g. "Visual C++ (sure)"
     '''
     l_compiler_info: _ida_ida.compiler_info_t = _compiler_info()
     l_compiler_id: int = l_compiler_info.id & _ida_typeinf.COMP_MASK
@@ -1690,7 +1853,7 @@ def _compiler_str() -> str:
 def pe_header() -> Optional[bytes]:
     ''' Returns the PE header saved in the IDB.
 
-        returns The PE header as bytes if we are in a PE file and None if we don't have any PE header
+        @return The PE header as bytes if we are in a PE file and None if we don't have any PE header
     '''
     return _idautils.peutils_t().header()
 
@@ -1698,7 +1861,7 @@ def pe_header() -> Optional[bytes]:
 def pe_header_linker_version() -> Tuple[int, int]:
     ''' This is a rewrite of Rolf Rolles script to get the linker info from the PE header
 
-        returns a tuple that looks like (major_version: int, minor_version: int)
+        @return a tuple that looks like (major_version: int, minor_version: int), (0, 0) if there is no PE header
         LLVM returns a major_version of 1 or 2, MSVC returns a major_version of 6+
     '''
     l_pe_header = pe_header()
@@ -1712,7 +1875,10 @@ def pe_header_linker_version() -> Tuple[int, int]:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def pe_header_os_version() -> Tuple[int, int]:
-    ''' Get the OS version from the PE header '''
+    ''' Get the OS version from the PE header
+
+    @return Tuple (major_version: int, minor_version: int). (0, 0) if there is no PE header
+    '''
     l_pe_header = pe_header()
     if l_pe_header is None:
         log_print("No PE header found", arg_type="ERROR")
@@ -1750,6 +1916,7 @@ def _pe_is_reproducible_build(arg_debug: bool = False) -> Optional[bool]:
 
     l_debug_directory_ea: int = input_file.imagebase + l_debug_rva
     for l_offset in range(0, l_debug_size - SIZE_OF_IMAGE_DEBUG_DIRECTORY + 1, SIZE_OF_IMAGE_DEBUG_DIRECTORY):
+        log_print(f"Debug directory entry at offset 0x{l_offset:x}", arg_debug) # Also checks if the user wants to abort. The size comes from the file, so it can be anything
         if not _ida_bytes.is_loaded(l_debug_directory_ea + l_offset + 0x0C):
             log_print(f"Debug directory at 0x{l_debug_directory_ea:x} is not loaded in the IDB", arg_debug)
             return None
@@ -1835,6 +2002,8 @@ def pe_header_compiled_time() -> str:
 def pdb_path() -> str:
     ''' Return the PDB filename from either 1. the loaded PDB or 2. the PDB path in the PE header
         Taken from <https://github.com/gaasedelen/lucid/blob/9f2480dc8e6bbb9421b5711533b0a98d2e9fb5af/plugins/lucid/util/ida.py#L23>
+
+        @return The path, empty string if there is none. SECURITY: The path in the PE header was written by whoever built the file, so do not open it without checking it. See pdb_load()
     '''
     l_pdb_node = _ida_netnode.netnode("$ pdb") # If we have a PDB loaded already, then use that info
     if l_pdb_node != _ida_netnode.BADNODE:
@@ -1893,6 +2062,16 @@ def pdb_load(arg_local_pdb_file: str = "",
         return False
     l_imagebase: int = l_temp_imagebase
 
+    l_pdb_file: str = arg_local_pdb_file or pdb_path()
+    if not l_pdb_file:
+        log_print("No arg_local_pdb_file given and there is no PDB path in the input file", arg_type="ERROR")
+        return False
+    if not arg_local_pdb_file and l_pdb_file.replace("/", "\\").startswith("\\\\"):
+        # SECURITY: This path is written by whoever built the file we are analyzing. Opening a network path (\\server\share\x.pdb) sends the users NTLM hash to that server.
+        # The symbol server only needs the file name.
+        log_print(f"The PDB path in the input file is a network path: '{l_pdb_file}', I will only use the file name. If you trust the path then use arg_local_pdb_file", arg_type="WARNING")
+        l_pdb_file = _re.split(r"[\\/]", l_pdb_file)[-1]
+
     l_local_symbol_cache: str = arg_local_symbol_cache or str(_os.path.dirname(input_file.idb_path))
     l_default_NT_SYMBOL_PATH = f"srv*{l_local_symbol_cache}*https://msdl.microsoft.com/download/symbols"
 
@@ -1902,12 +2081,9 @@ def pdb_load(arg_local_pdb_file: str = "",
         _os.environ['_NT_SYMBOL_PATH'] = l_default_NT_SYMBOL_PATH
         l_we_set_NT_SYMBOL_PATH = True
 
-    l_pdb_file = arg_local_pdb_file or pdb_path()
     log_print(f"l_imagebase: 0x{l_imagebase:x}, l_pdb_file: {l_pdb_file}", arg_debug)
     l_pdb_node.altset(PDB_DLLBASE_NODE_IDX, l_imagebase) # The alt* part is usually an int
     l_pdb_node.supset(PDB_DLLNAME_NODE_IDX, l_pdb_file) # the sup* part is usually a str
-
-    # TODO: Verify that l_pdb_file actually is set to something
 
     try:
         plugin_load_and_run("pdb", PDB_CC_USER_WITH_DATA, arg_debug=arg_debug) # See https://reverseengineering.stackexchange.com/questions/8171/
@@ -1981,7 +2157,10 @@ class _input_file_object():
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def _as_dict(self) -> Dict[str, str]:
-        ''' Return all info about the file in a dict (JSON) '''
+        ''' Return all info about the file in a dict (JSON)
+
+        @return Dict[name of the property: str, value: str]
+        '''
         res = {}
         for l_property in dir(self):
             if l_property.startswith('_'):
@@ -1997,7 +2176,10 @@ class _input_file_object():
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def __str__(self) -> str:
-        ''' Print all the properties as string '''
+        ''' Print all the properties as string
+
+        @return One property per line
+        '''
         res = ""
         for k,v in self._as_dict().items():
             res += f"{k}: {v}\n"
@@ -2005,7 +2187,10 @@ class _input_file_object():
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def __repr__(self) -> str:
-        ''' The type and all the properties, one per line '''
+        ''' The type and all the properties, one per line
+
+        @return The text
+        '''
         return f"{type(self)} which has str(self):\n{str(self)}"
 
 input_file = _input_file_object() # Recreated in the "new_file_opened_notification_callback" function
@@ -2014,6 +2199,8 @@ input_file = _input_file_object() # Recreated in the "new_file_opened_notificati
 def current_address() -> int:
     ''' Returns the address where cursor is. (OBS! Cursor in IDA is NOT the mouse cursor but where the blinking line is)
     Replacement for ida_kernwin.get_screen_ea()
+
+    @return The address, ida_idaapi.BADADDR if there is no window with an address
     '''
 
     # TODO: check for ida_domain?
@@ -2023,28 +2210,126 @@ here = current_address
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _idaapi_str2ea(arg_expression: str, arg_screen_ea: int = _ida_idaapi.BADADDR) -> int:
-    '''  wrapper around ida_kernwin.str2ea() (without the exception)
+    ''' Wrapper around ida_kernwin.str2ea_ex() (without the exception)
     IDA < 8.3: ida_kernwin.str2ea() returns BADADDR, IDA >= 8.3: ida_kernwin.str2ea() returns None
 
+    SECURITY: ida_kernwin.str2ea() runs everything it does not understand as an IDC expression, so the text 'call_system("calc.exe")' really starts a program.
+    The text can come from the file we are analyzing (names, types, strings) or from the clipboard, so S2EAOPT_NOCALC turns that off.
+    Arithmetic (e.g. "0x10 * 2") is handled by eval_expression() instead.
+
+    @param arg_expression A name, a hex number, a segment:offset or a register name (if the debugger is active)
+    @param arg_screen_ea The address that "+<delta>" and "-<delta>" are relative to
     @return Returns ida_idaapi.BADADDR on failure
     '''
+    l_ida_kernwin_str2ea_res: Optional[int] = None
     try:
-        l_ida_kernwin_str2ea_res: Optional[int] = _ida_kernwin.str2ea(arg_expression, arg_screen_ea)
+        if hasattr(_ida_kernwin, "str2ea_ex"):
+            l_ida_kernwin_str2ea_res = _ida_kernwin.str2ea_ex(arg_expression, arg_screen_ea, _ida_kernwin.S2EAOPT_NOCALC)
+        elif _re.fullmatch(r"[\w?@$.:+\- ]+", arg_expression): # Old IDA without str2ea_ex(): no parentheses --> no function calls
+            l_ida_kernwin_str2ea_res = _ida_kernwin.str2ea(arg_expression, arg_screen_ea)
         res = l_ida_kernwin_str2ea_res if l_ida_kernwin_str2ea_res is not None else _ida_idaapi.BADADDR
     except TypeError as exc:
-        log_print(f'ida_kernwin.str2ea("{arg_expression}") failed. Exception: {exc}', arg_type="ERROR")
+        log_print(f'ida_kernwin.str2ea_ex("{arg_expression}") failed. Exception: {exc}', arg_type="ERROR")
         res = _ida_idaapi.BADADDR
     return res
+
+# Operator --> (precedence, function). Same precedence and rounding (towards 0) as in C
+_G_EXPRESSION_OPERATORS: Dict[str, Tuple[int, Callable[[int, int], int]]] = {
+    "|":  (1, lambda arg_left, arg_right: arg_left | arg_right),
+    "^":  (2, lambda arg_left, arg_right: arg_left ^ arg_right),
+    "&":  (3, lambda arg_left, arg_right: arg_left & arg_right),
+    "<<": (4, lambda arg_left, arg_right: arg_left << arg_right),
+    ">>": (4, lambda arg_left, arg_right: arg_left >> arg_right),
+    "+":  (5, lambda arg_left, arg_right: arg_left + arg_right),
+    "-":  (5, lambda arg_left, arg_right: arg_left - arg_right),
+    "*":  (6, lambda arg_left, arg_right: arg_left * arg_right),
+    "/":  (6, lambda arg_left, arg_right: abs(arg_left) // abs(arg_right) * (1 if (arg_left < 0) == (arg_right < 0) else -1)),
+    "%":  (6, lambda arg_left, arg_right: abs(arg_left) % abs(arg_right) * (-1 if arg_left < 0 else 1))}
+_G_EXPRESSION_UNARY_OPERATORS: Dict[str, Callable[[int], int]] = {"unary+": lambda arg_value: arg_value, "unary-": lambda arg_value: -arg_value, "unary~": lambda arg_value: ~arg_value}
+_G_EXPRESSION_MAX_SHIFT: int = 128 # "1 << 99999999999" would use all memory
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _expression_to_rpn(arg_expression: str) -> Optional[List[str]]:
+    ''' Internal function, used by eval_expression(). Checks the syntax of an arithmetic expression and converts it to RPN (Reverse Polish Notation), nothing is evaluated here.
+    e.g. "esi + edx * 0x10" --> ["esi", "edx", "0x10", "*", "+"]
+    Read more: <https://en.wikipedia.org/wiki/Shunting_yard_algorithm>
+
+    @param arg_expression The text to parse
+    @return The parts in the order they should be evaluated, None if the text is not an arithmetic expression (e.g. a line copied from the disassembly)
+    '''
+    res: List[str] = []
+    l_operators: List[str] = []
+    l_expect_operand: bool = True
+    for l_token in _re.findall(r"<<|>>|[-+*/%&|^~()<>]|[^\s\-+*/%&|^~()<>]+", arg_expression): # No log_print() needed, this is one short line of text and it only looks at every token once
+        if l_expect_operand:
+            if l_token in ("+", "-", "~"):
+                l_operators.append("unary" + l_token)
+            elif l_token == "(":
+                l_operators.append(l_token)
+            elif _re.fullmatch(r"[\w?@$.:]+", l_token): # A number, name or register
+                res.append(l_token)
+                l_expect_operand = False
+            else:
+                return None
+            continue
+
+        if l_token == ")":
+            while l_operators and l_operators[-1] != "(":
+                res.append(l_operators.pop())
+            if not l_operators: return None # ) without (
+            l_operators.pop()
+            continue
+
+        if l_token not in _G_EXPRESSION_OPERATORS: return None # E.g. two names after each other
+        while l_operators and l_operators[-1] != "(" and (l_operators[-1] in _G_EXPRESSION_UNARY_OPERATORS or _G_EXPRESSION_OPERATORS[l_operators[-1]][0] >= _G_EXPRESSION_OPERATORS[l_token][0]):
+            res.append(l_operators.pop())
+        l_operators.append(l_token)
+        l_expect_operand = True
+
+    if l_expect_operand or "(" in l_operators: return None
+    return res + l_operators[::-1]
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _eval_rpn(arg_rpn: List[str], arg_supress_error: bool = False, arg_debug: bool = False) -> Optional[int]:
+    ''' Internal function, used by eval_expression(). Calculates the result from _expression_to_rpn(). The names, registers and numbers are looked up with eval_expression()
+
+    @param arg_rpn The output from _expression_to_rpn()
+    @param arg_supress_error If True, then do not log an error if something can't be evaluated
+    @return The result, None if one of the names could not be resolved or if the calculation is not possible (e.g. division by 0)
+    '''
+    l_stack: List[int] = []
+    for l_token in arg_rpn:
+        if l_token in _G_EXPRESSION_UNARY_OPERATORS:
+            l_stack.append(_G_EXPRESSION_UNARY_OPERATORS[l_token](l_stack.pop()))
+        elif l_token in _G_EXPRESSION_OPERATORS:
+            l_right: int = l_stack.pop()
+            l_left: int = l_stack.pop()
+            if (l_token in ("/", "%") and l_right == 0) or (l_token in ("<<", ">>") and not 0 <= l_right <= _G_EXPRESSION_MAX_SHIFT):
+                if arg_debug or not arg_supress_error:
+                    log_print(f"Cannot calculate {l_left} {l_token} {l_right}", arg_type="ERROR")
+                return None
+            l_stack.append(_G_EXPRESSION_OPERATORS[l_token][1](l_left, l_right))
+        else:
+            l_value: Optional[int] = eval_expression(l_token, arg_supress_error=arg_supress_error, arg_debug=arg_debug)
+            if l_value is None: return None
+            l_stack.append(l_value)
+        log_print(f"{l_token} --> stack: {l_stack}", arg_debug)
+    return l_stack[0]
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def eval_expression(arg_expression: EvaluateType, arg_supress_error: bool = False, arg_debug: bool = False) -> Optional[int]:
     ''' This function tries to evaluate whatever you give it into an int. E.g. "esi + edx * 0x10 + 3" (if the debugger is active) or "0x11 + 0x11"
+        These operators work (same precedence as in C): ( ) + - * / % & | ^ ~ << >>
 
         Replacement for ida_kernwin.str2ea()
 
         OBS! This is NOT a pure replacement of ida_kernwin.str2ea()!
         ida_kernwin.str2ea("11") --> 0x11, eval_expression("11") --> 0x0B
+        ida_kernwin.str2ea() runs IDC code such as 'get_wide_dword(0x401000)' or 'call_system("calc.exe")', this function does NOT since the text can come from the file
+        you are analyzing. If you want to run IDC, then use ida_expr.eval_idc_expr()
 
+        @param arg_expression An int, a str (number, name, register, expression or a line with an address in it) or an object with an address, see EvaluateType
+        @param arg_supress_error If True, then do not log an error if arg_expression can't be evaluated
         @return Returns the value (int) that the the input evaluated to
     '''
     if isinstance(arg_expression, int): # Can handle an address in int form i.e. ea_t
@@ -2100,20 +2385,27 @@ def eval_expression(arg_expression: EvaluateType, arg_supress_error: bool = Fals
     if arg_expression.lower() == 'peb':
         return win_PEB(arg_debug=arg_debug)
 
-    arg_expression = arg_expression.replace("`", "") # Handle WinDBGs funky address string.
+    arg_expression = arg_expression.replace("`", "").strip() # Handle WinDBGs funky address string.
 
-    if arg_expression.startswith(('-', '+')): # ida_kernwin.str2ea() behaves strange when the first character is either - or +
-        l_sign: str = arg_expression[0]
+    # A single number or name does not need the parser. (This is the most common case by far)
+    l_rpn: Optional[List[str]] = None if _re.fullmatch(r"[\w?@$.:]*", arg_expression) else _expression_to_rpn(arg_expression)
+    if l_rpn is not None and len(l_rpn) > 1: # E.g. "library.dll + 0x20", "-5 + 3" or "(0x10 + 0x20) * 2"
+        l_name_ea: int = _ida_name.get_name_ea(_ida_idaapi.BADADDR, arg_expression) # A name can have these characters in it, then the name wins
+        return l_name_ea if l_name_ea != _ida_idaapi.BADADDR else _eval_rpn(l_rpn, arg_supress_error=arg_supress_error, arg_debug=arg_debug)
+    if l_rpn is not None:
+        arg_expression = l_rpn[0] # One number or name, without parentheses
+
+    # If we get here with an operator in arg_expression then it is NOT a correct expression, e.g. "some text 0x401000 + 0x20". Do the best we can
+    if arg_expression.startswith(('-', '+')): # ida_kernwin.str2ea() reads this as relative to the cursor
         log_print(f"calling eval_expression() recursive with '{arg_expression[1:]}'", arg_debug)
-        res = eval_expression(arg_expression[1:], arg_debug=arg_debug)
-        if res is None:
-            log_print("recursive eval_expression() returned None", arg_type="ERROR")
-            return None
-        return res if l_sign == '+' else -res
+        res = eval_expression(arg_expression[1:], arg_supress_error=arg_supress_error, arg_debug=arg_debug)
+        if res is None: return None
+        return -res if arg_expression.startswith('-') else res
 
-    if "+" in arg_expression: # E.g. "library.dll + 0x20"
+    if "+" in arg_expression:
         log_print("Found '+' so going to split and recursive call", arg_debug)
-        l_parts = [x.strip() for x in arg_expression.split('+') if x]
+        l_parts = [l_text.strip() for l_text in arg_expression.split('+') if l_text.strip()]
+        if not l_parts: return None
         res = 0
         for l_part in l_parts:
             _t = eval_expression(l_part, arg_supress_error=arg_supress_error, arg_debug=arg_debug)
@@ -2122,8 +2414,8 @@ def eval_expression(arg_expression: EvaluateType, arg_supress_error: bool = Fals
             res += _t
         return res
 
-    if _re.fullmatch(r"^\d+$", arg_expression): # This regexp just means "all digits"
-        arg_expression = arg_expression + "." # Transform a number in string format (e.g. "22") --> "22." (parse as 22 in decimal and NOT in hex) This is done so eval_expression("11") == eval_expression("0+11"). ida_kernwin.str2ea("11") != ida_kernwin.str2ea("0+11")
+    if _re.fullmatch(r"[0-9]+\.?", arg_expression): # All digits --> decimal, so eval_expression("11") == eval_expression("0+11"). ida_kernwin.str2ea("11") reads it as hex. IDC writes decimal numbers as "11."
+        return int(arg_expression.rstrip("."), 10)
 
     # Refreshing the debugger memory is VERY expensive, so only do it if the name could not be resolved.
     # (If you have allocated memory or loaded a DLL via appcall, then IDA doesn't know about the new names until we refresh)
@@ -2136,31 +2428,31 @@ def eval_expression(arg_expression: EvaluateType, arg_supress_error: bool = Fals
 
         res = _idaapi_str2ea(arg_expression) # Is it a simple expression? This can handle register name as string
         if res != _ida_idaapi.BADADDR:
-            log_print(f"Simple expression eval: ida_kernwin.str2ea('{arg_expression}') resolved to 0x{res:x}", arg_debug)
+            log_print(f"Simple expression eval: _idaapi_str2ea('{arg_expression}') resolved to 0x{res:x}", arg_debug)
             return res
 
         res = _idaapi_str2ea(f"kernel32_{arg_expression}") # Simplify kernel32 API lookups e.g. GetProcAddress --> kernel32_GetProcAddress
-        log_print(f"KERNEL32 API lookup: ida_kernwin.str2ea('kernel32_{arg_expression}') resolved to 0x{res:x}", arg_debug)
+        log_print(f"KERNEL32 API lookup: _idaapi_str2ea('kernel32_{arg_expression}') resolved to 0x{res:x}", arg_debug)
         if res != _ida_idaapi.BADADDR:
             return res
 
     # Try to regexp out something out of the strange string the user gave me
     l_regexp_label_and_address = "[0-9a-f]{4,16}|(?:[a-z_?][a-z_?0-9@$]+)" # IDA does allow you to use ':' in the name BUT it will be printed as '_' so to avoid confusion, I do NOT allow ':' nor '.'
-    matches = _re.findall(l_regexp_label_and_address, arg_expression, _re.IGNORECASE)
+    l_matches: List[str] = _re.findall(l_regexp_label_and_address, arg_expression, _re.IGNORECASE)
 
     log_print("Following matches will be tested as a destination:", arg_debug)
-    log_print(str(matches), arg_debug)
+    log_print(str(l_matches), arg_debug)
 
     # The following code snippet can parse a longer line and try to take out tokens that can be a name or address.
     # E.g. "This line has some strange prefix .text:000000018001EB2A                 mov     rdi, rax" --> 0x000000018001EB2A
-    for match in matches: # Return the first match that can be parsed as an int
-        res = _idaapi_str2ea(match)
-        log_print(f"_ida_kernwin.str2ea('{match}') resolved to 0x{res:x}", arg_debug)
+    for l_match in l_matches: # Return the first match that can be parsed as an int
+        res = _idaapi_str2ea(l_match)
+        log_print(f"_idaapi_str2ea('{l_match}') resolved to 0x{res:x}", arg_debug)
         if res != _ida_idaapi.BADADDR:
             return res
 
         # Only treat the token as a raw hex number if it contains at least one digit, otherwise words like "decade", "face" or "beef" would become addresses
-        l_hex_candidate = match[1:] if match[0:1].lower() == 'x' else match
+        l_hex_candidate = l_match[1:] if l_match[0:1].lower() == 'x' else l_match
         if _re.fullmatch(r"[0-9a-f]+", l_hex_candidate, _re.IGNORECASE) and _re.search(r"\d", l_hex_candidate):
             return int(l_hex_candidate, 16)
 
@@ -2174,6 +2466,8 @@ def address(arg_label_or_address: EvaluateType, arg_supress_error: bool = False,
     or address (int) and try to resolve it into an address (int) in a smart way.
     You can use the syntax +<num bytes> and -<num bytes> to jump down or up from the current_address()
 
+    @param arg_label_or_address An address, name, label, register or expression, see EvaluateType
+    @param arg_supress_error If True, then do not log an error if the address can't be found
     @return Returns a valid address (int) on success and ida_idaapi.BADADDR on fail
 
     Replacement for ida_name.get_name_ea()
@@ -2185,10 +2479,10 @@ def address(arg_label_or_address: EvaluateType, arg_supress_error: bool = False,
     if isinstance(arg_label_or_address, int):
         res = arg_label_or_address
     elif isinstance(arg_label_or_address, str) and arg_label_or_address.startswith(("+", "-")):
-        l_offset: Optional[int] = eval_expression(arg_label_or_address[1:], arg_supress_error=arg_supress_error, arg_debug=arg_debug)
+        l_offset: Optional[int] = eval_expression(arg_label_or_address, arg_supress_error=arg_supress_error, arg_debug=arg_debug) # With the sign, so "-0x10 + 5" means current_address() - 0x0B
         if l_offset is None:
             return _ida_idaapi.BADADDR
-        res = current_address() + l_offset if arg_label_or_address.startswith("+") else current_address() - l_offset
+        res = current_address() + l_offset
     else:
         res = eval_expression(arg_label_or_address, arg_supress_error=arg_supress_error, arg_debug=arg_debug)
 
@@ -2199,8 +2493,29 @@ def address(arg_label_or_address: EvaluateType, arg_supress_error: bool = False,
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _address_range_end(arg_ea: EvaluateType, arg_debug: bool = False) -> int:
+    ''' Internal function. Same as address() but for the END of a range. The end is exclusive, so it can be the first byte AFTER the last segment and address() says that such an address is not valid.
+
+    @param arg_ea The end of the range. A segment (ida_segment.segment_t) means the end of that segment
+    @return The end address, ida_idaapi.BADADDR if it could not be resolved
+    '''
+    if isinstance(arg_ea, _ida_segment.segment_t): return arg_ea.end_ea
+
+    res: int = address(arg_ea, arg_supress_error=True, arg_debug=arg_debug)
+    if res != _ida_idaapi.BADADDR: return res
+
+    l_end: Optional[int] = eval_expression(arg_ea, arg_supress_error=True, arg_debug=arg_debug)
+    if l_end is not None and 0 < l_end < _ida_idaapi.BADADDR and _ida_bytes.is_mapped(l_end - 1): return l_end
+    return _ida_idaapi.BADADDR
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def relative_virtual_address(arg_ea: EvaluateType, arg_from_DLL_base: bool = False, arg_debug: bool = False) -> Optional[int]:
-    ''' Returns the offset from imagebase to the given address a.k.a RVA '''
+    ''' Returns the offset from imagebase to the given address a.k.a RVA
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_from_DLL_base Set to True to count from the start of the DLL that arg_ea is in, needs an active debugger. Default is to count from the imagebase of the input file
+    @return The offset, None if arg_ea could not be resolved
+    '''
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
         log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the IDB", arg_type="ERROR")
@@ -2219,7 +2534,11 @@ rva = relative_virtual_address
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def virtual_address_to_module_and_offset(arg_ea: EvaluateType, arg_debug: bool = False) -> str:
-    ''' Returns a string in the form: "module.dll + 0x1000" '''
+    ''' Returns a string in the form: "module.dll + 0x1000"
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return The text, "<<< error: ... >>>" if something failed
+    '''
     l_module_str: str = ""
     l_is_debugging: bool = debugger_is_active()
     if l_is_debugging:
@@ -2240,6 +2559,7 @@ def virtual_address_to_module_and_offset(arg_ea: EvaluateType, arg_debug: bool =
 def fileoffset_to_virtual_address(arg_file_offset: int) -> int:
     ''' Take in a file offset and return the Virtual Address that matches to
 
+    @param arg_file_offset The offset from the start of the input file
     @return ida_idaapi.BADADDR on fail, otherwise the virtual address
     '''
     return _ida_loader.get_fileregion_ea(arg_file_offset)
@@ -2248,6 +2568,7 @@ def fileoffset_to_virtual_address(arg_file_offset: int) -> int:
 def virtual_address_to_fileoffset(arg_ea: EvaluateType) -> int:
     ''' Take in a virtual address and return the file offset
 
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
     @return -1 on fail, otherwise the file offset
     '''
     l_addr: int = address(arg_ea)
@@ -2265,7 +2586,12 @@ def function(arg_ea: EvaluateType,
     Exception: unknown bytes in memory that the debugger added (e.g. a DLL loaded in the debugged process) are always turned into code + function,
     those segments are temporary and not saved in the IDB. This way you can call e.g. decompile("kernelbase_LoadLibraryA") during debugging.
 
-    Replacement for ida_funcs.get_func() and ida_funcs.add_func() '''
+    Replacement for ida_funcs.get_func() and ida_funcs.add_func()
+
+    @param arg_ea Any address in the function, the name of the function or a function object. See EvaluateType
+    @param arg_create_function Set to True to create the function if there is none
+    @return The function, None if there is no function
+    '''
 
     if isinstance(arg_ea, _ida_funcs.func_t):
         log_print("arg_ea is already of type _ida_funcs.func_t.", arg_debug, arg_type="WARNING")
@@ -2303,6 +2629,7 @@ def function(arg_ea: EvaluateType,
 def function_is_lumina_name(arg_function: EvaluateType, arg_debug: bool = False) -> Optional[bool]:
     ''' Did the name (and type) of the function come from a Lumina server? (ida_funcs.FUNC_LUMINA)
 
+    @param arg_function Any address in the function or the name of the function, see EvaluateType
     @return True/False, None if there is no function at arg_function
     '''
     l_func: Optional[_ida_funcs.func_t] = function(arg_function, arg_debug=arg_debug)
@@ -2313,7 +2640,12 @@ def function_is_lumina_name(arg_function: EvaluateType, arg_debug: bool = False)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def decompiler_set_config(arg_key: str, arg_value: BoolishType) -> bool:
-    ''' In hexrays.cfg, there are many settings that one can set. Use this function to change them '''
+    ''' In hexrays.cfg, there are many settings that one can set. Use this function to change them
+
+    @param arg_key The name of the setting in hexrays.cfg, e.g. "RIGHT_MARGIN"
+    @param arg_value The new value
+    @return True if the decompiler accepted the setting, otherwise False
+    '''
     arg_key = arg_key.upper()
 
     if arg_key in ("PSEUDOCODE_SYNCED", "PSEUDOCODE_SYNC_XPOS", "DISPLAY_WAIT_BOX", "COLLAPSE_LVARS", "GENERATE_EA_LABELS", "AUTO_UNHIDE", "GENERATE_EMPTY_LINES"):
@@ -2337,8 +2669,12 @@ def decompile(arg_ea: EvaluateType,
     ''' The problem with the normal ida_hexrays.decompile() is that it's not done with the decompilation when the the function returns.
     You can see the difference if you run: cfunc = ida_hexrays.decompile(<function that has not been decompiled before>);print(f"len of treeitems: {len(cfunc.treeitems)}")
 
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
+    @param arg_hf If you send in an ida_hexrays.hexrays_failure_t, then it is filled with the reason if the decompilation fails
     @param arg_flags Default is ida_hexrays.DECOMP_GXREFS_DEFLT. Read more at [the official docs](https://python.docs.hex-rays.com/ida_hexrays/index.html#ida_hexrays.decompile)
+    @param arg_create_function Set to True to create the function if there is none, see function()
     @param arg_force_fresh_decompilation Default False --> use the decompiler cache (fast). Set to True to throw away the cached result and decompile again (slow)
+    @return The decompiled function, None if it could not be decompiled (the reason is written to the log)
 
     Replacement for ida_hexrays.decompile()
 
@@ -2384,6 +2720,9 @@ def decompile_many(arg_outfile: str = "",
        @param arg_outfile Where to save the decompiled file. If this is not set, then create the C file in the same directory as the IDB
        @param arg_functions List of functions that should be decompiled, if this is empty then all functions that are not library functions are decompiled
        @param arg_allow_overwrite_c_file Default True. Create a new file or overwrite existing file, if this is False then the fail if the file already exists
+       @param arg_allow_user_to_stop Show a dialog where the user can cancel
+       @param arg_use_lumina Ask the Lumina server for names first. PRIVACY: this sends hashes of your functions to the server
+       @return True if the file was created, otherwise False
     '''
 
     # TODO: This function does not work very well, it's slow and the output file is very hard to read. Maybe I should emulate the function with my own loop?
@@ -2397,7 +2736,7 @@ def decompile_many(arg_outfile: str = "",
     if not arg_outfile:
         arg_outfile = input_file.idb_path + '.c'
 
-    l_functions = [address(func, arg_debug=arg_debug) for func in arg_functions] if arg_functions else functions(arg_allow_library_functions=False, arg_debug=arg_debug)
+    l_functions = [address(l_func, arg_debug=arg_debug) for l_func in arg_functions] if arg_functions else functions(arg_allow_library_functions=False, arg_debug=arg_debug)
     l_functions = [l_function for l_function in l_functions if l_function != _ida_idaapi.BADADDR]
     if not l_functions:
         log_print("No functions to decompile", arg_type="ERROR")
@@ -2446,7 +2785,12 @@ def decompile_many(arg_outfile: str = "",
 def decompiler_pseudocode(arg_ea: EvaluateType,
                arg_force_fresh_decompilation: bool = False,
                arg_debug: bool = False) -> str:
-    ''' Get the pseudo code for a function. To work with the object (ida_hexrays.cfunc_t) use decompile() '''
+    ''' Get the pseudo code for a function. To work with the object (ida_hexrays.cfunc_t) use decompile()
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_force_fresh_decompilation Set to True to throw away the cached decompilation and decompile the function again
+    @return The pseudocode, "<<< Could NOT decompile ... >>>" if it failed
+    '''
 
     l_cfunc = decompile(arg_ea, arg_force_fresh_decompilation=arg_force_fresh_decompilation, arg_debug=arg_debug)
     if l_cfunc is None:
@@ -2460,8 +2804,10 @@ def decompiler_comments(arg_functions: Optional[Union[List[EvaluateType], Evalua
                         arg_allow_library_functions: bool = True,
                         arg_debug: bool = False) -> Optional[Dict[int, str]]:
     ''' Returns all user set comments from decompiler view
+    @param arg_functions One function or a list of functions, None --> all functions
     @param arg_regexp Filter to only include comments that match this regexp.
     If arg_regexp == "" then include all comments
+    @param arg_allow_library_functions Set to False to skip library functions. Only used if arg_functions is None
 
     @return Dict[ea: int, comment: str]
     '''
@@ -2475,6 +2821,7 @@ def decompiler_comments(arg_functions: Optional[Union[List[EvaluateType], Evalua
 
     res: Dict[int, str] = {}
     for l_function in l_functions:
+        log_print(f"Reading the decompiler comments in the function at 0x{l_function:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
         l_comments = _ida_hexrays.restore_user_cmts(l_function)
         if l_comments is None:
             continue
@@ -2488,11 +2835,28 @@ def decompiler_comments(arg_functions: Optional[Union[List[EvaluateType], Evalua
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _keep_cfunc_alive(arg_object: Any, arg_cfunc: _ida_hexrays.cfuncptr_t) -> None:
+    ''' Internal function. Variables, expressions and instructions from the decompiler (lvar_t, cexpr_t, cinsn_t) are owned by the cfunc. If the cfunc is freed (e.g. the decompiler
+    cache is cleared) then they point to freed memory and IDA gives wrong values or crashes. Save a reference to the cfunc in the object, so the cfunc lives as long as the object.
+
+    @param arg_object The object that is owned by the cfunc
+    @param arg_cfunc The owner
+    @return None
+    '''
+    arg_object._community_base_cfunc = arg_cfunc
+    return
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def decompiler_variable(arg_function: EvaluateType,
                         arg_variable_name: Union[str, _ida_hexrays.lvar_t],
                         arg_debug: bool = False
                         ) -> Optional[_ida_hexrays.lvar_t]:
-    ''' Find the local variable (_ida_hexrays.lvar_t) given the function and the name seen in the pseudocode view '''
+    ''' Find the local variable (_ida_hexrays.lvar_t) given the function and the name seen in the pseudocode view
+
+    @param arg_function Any address in the function or the name of the function, see EvaluateType
+    @param arg_variable_name The name of the variable. If this already is an ida_hexrays.lvar_t then it is returned as it is
+    @return The variable, None if there is no variable with that name
+    '''
     if isinstance(arg_variable_name, _ida_hexrays.lvar_t):
         return arg_variable_name
 
@@ -2503,19 +2867,19 @@ def decompiler_variable(arg_function: EvaluateType,
 
     for l_variable in l_cfunc.lvars:
         if l_variable.name == arg_variable_name:
-            # The lvar_t is owned by the cfunc, if the cfunc is freed then the lvar_t points to freed memory (and IDA crashes when it's used).
-            # Keep the cfunc alive until the next call to this function.
-            global _g_keep_alive_cfunc_for_decompiler_variable
-            _g_keep_alive_cfunc_for_decompiler_variable = l_cfunc
+            _keep_cfunc_alive(l_variable, l_cfunc)
             return l_variable
     log_print(f"Could not find any variable with the name '{arg_variable_name}'", arg_type="ERROR")
     return None
 
-_g_keep_alive_cfunc_for_decompiler_variable: Optional[_ida_hexrays.cfuncptr_t] = None
-
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _decompiler_variable_locator(arg_function_address: int, arg_variable: Union[str, _ida_hexrays.lvar_t], arg_debug: bool = False) -> Optional[_ida_hexrays.lvar_locator_t]:
-    ''' Internal function. Returns a COPY of the variables locator so it does not depend on the lifetime of the cfunc that owns the lvar_t '''
+    ''' Internal function. Returns a COPY of the variables locator so it does not depend on the lifetime of the cfunc that owns the lvar_t
+
+    @param arg_function_address The start address of the function
+    @param arg_variable The name of the variable or the variable itself
+    @return The locator, None if there is no such variable
+    '''
     l_lvar = decompiler_variable(arg_function_address, arg_variable, arg_debug=arg_debug)
     if l_lvar is None:
         return None
@@ -2526,7 +2890,13 @@ def decompiler_variable_set_name(arg_function: EvaluateType,
                                  arg_variable: Union[str, _ida_hexrays.lvar_t],
                                  arg_new_variable_name: str,
                                  arg_debug: bool = False) -> Optional[bool]:
-    ''' Rename a pseudocode local variable (ida_hexrays.lvar_t) in the decompiler view given the function and the name as it seen in the pseudo code view '''
+    ''' Rename a pseudocode local variable (ida_hexrays.lvar_t) in the decompiler view given the function and the name as it seen in the pseudo code view
+
+    @param arg_function Any address in the function or the name of the function, see EvaluateType
+    @param arg_variable The current name of the variable or the variable itself
+    @param arg_new_variable_name The new name
+    @return True if the name was changed, False if the decompiler did not accept it, None if the function or the variable could not be found
+    '''
 
     l_function_temp = function(arg_function, arg_debug=arg_debug)
     if l_function_temp is None:
@@ -2548,7 +2918,13 @@ def decompiler_variable_set_type(arg_function: EvaluateType,
                                  arg_variable: Union[str, _ida_hexrays.lvar_t],
                                  arg_new_type: Union[str, _ida_typeinf.tinfo_t],
                                  arg_debug: bool = False) -> Optional[bool]:
-    ''' Change type of a pseudocode local variable (lvar) in the decompiler view given the function and the name as it seen in the pseudo code view '''
+    ''' Change type of a pseudocode local variable (lvar) in the decompiler view given the function and the name as it seen in the pseudo code view
+
+    @param arg_function Any address in the function or the name of the function, see EvaluateType
+    @param arg_variable The name of the variable or the variable itself
+    @param arg_new_type The new type, e.g. "HANDLE". See get_type()
+    @return True if the type was changed, False if the decompiler did not accept it, None if the function, the variable or the type could not be found
+    '''
 
     l_function_temp = function(arg_function, arg_debug=arg_debug)
     if l_function_temp is None:
@@ -2612,7 +2988,7 @@ def dump_to_disk(arg_ea_start: Optional[EvaluateType] = None,
         l_len = max(l_selection_end, l_selection_start) - arg_ea_start
         log_print(f"sel_start: 0x{l_selection_start:x}, sel_end: 0x{l_selection_end:x}, l_len: 0x{l_len:x}", arg_debug)
 
-    if arg_ea_start == _ida_idaapi.BADADDR or not l_len:
+    if arg_ea_start == _ida_idaapi.BADADDR or l_len <= 0:
         log_print("You need to give arg_ea_start and arg_len OR select the range of bytes you want to dump.", arg_type="ERROR")
         return None
 
@@ -2621,14 +2997,16 @@ def dump_to_disk(arg_ea_start: Optional[EvaluateType] = None,
         log_print(f'read_bytes({_hex_str_if_int(arg_ea_start)}) failed', arg_type="ERROR")
         return None
 
-    bytes_from_IDB: bytearray = bytearray(l_temp_bytes)
+    l_bytes_from_IDB: bytearray = bytearray(l_temp_bytes)
     if arg_xor_key is not None:
         arg_xor_key = hex_parse(arg_xor_key, arg_debug=arg_debug)
         if not arg_xor_key:
             log_print("Invalid arg_xor_key, could not find any way to parse it as a hex string.", arg_type="ERROR")
             return None
-        for i in range(0, len(bytes_from_IDB)):
-            bytes_from_IDB[i] ^= bytearray.fromhex(arg_xor_key[i % len(arg_xor_key)])[0]
+        l_xor_key: bytes = bytes.fromhex("".join(arg_xor_key))
+        for l_index in range(0, len(l_bytes_from_IDB)):
+            if l_index % 0x10000 == 0: log_print(f"XOR at offset 0x{l_index:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
+            l_bytes_from_IDB[l_index] ^= l_xor_key[l_index % len(l_xor_key)]
     else:
         arg_xor_key = []
     if not arg_filename:
@@ -2640,16 +3018,18 @@ def dump_to_disk(arg_ea_start: Optional[EvaluateType] = None,
         arg_filename += ".dump"
 
     if arg_filename == "|clipboard|":
-        l_temp = hex_parse(bytes_from_IDB, arg_debug=arg_debug)
+        l_temp = hex_parse(l_bytes_from_IDB, arg_debug=arg_debug)
         l_hex_text = " ".join(l_temp)
         log_print(f"Going to copy the following string into the clipboard: {l_hex_text}", arg_debug)
-        clipboard_copy(l_hex_text, arg_debug=arg_debug)
+        if not clipboard_copy(l_hex_text, arg_debug=arg_debug): return None # clipboard_copy() has already logged why
     else:
         with open(arg_filename, "wb") as f:
-            f.write(bytes_from_IDB)
+            f.write(l_bytes_from_IDB)
 
     log_print(f"{'selected bytes' if l_valid_selection else 'function call'} dumped 0x{l_len:x} bytes from 0x{arg_ea_start:x} to '{arg_filename}' XORed with '{' '.join(arg_xor_key)}' ", arg_type="INFO")
     return arg_filename
+
+_G_MAX_BOOKMARKS: int = 1024 # IDA has the bookmark slots 0..1023
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def bookmark(arg_ea: EvaluateType, arg_description: Optional[str] = None, arg_debug: bool = False) -> Optional[str]:
@@ -2671,6 +3051,15 @@ def bookmark(arg_ea: EvaluateType, arg_description: Optional[str] = None, arg_de
         log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the IDB", arg_type="ERROR")
         return None
 
+    l_slot: int = -1 # The slot that has a bookmark on this address, otherwise the first empty slot. -1 --> all slots are used by other addresses
+    l_has_bookmark: bool = False
+    for l_index in range(0, _G_MAX_BOOKMARKS): # IDA does not leave holes in the list, so the first empty slot means that there are no more bookmarks
+        l_ea = _ida_idc.get_marked_pos(l_index)
+        if l_ea in (_ida_idaapi.BADADDR, l_addr):
+            l_slot = l_index
+            l_has_bookmark = l_ea == l_addr
+            break
+
     if arg_description is not None:
         # Taken from <https://docs.hex-rays.com/developer-guide/idc/idc-api-reference/alphabetical-list-of-idc-functions/367>
         # ea      - address to mark
@@ -2683,30 +3072,19 @@ def bookmark(arg_ea: EvaluateType, arg_description: Optional[str] = None, arg_de
         #           Should be not empty.
         # returns: none
 
-        # Need to find first empty slot for our bookmark
-        for bookmark_slot in range(0, 1024):
-            l_ea = _ida_idc.get_marked_pos(bookmark_slot)
-            if l_ea in (_ida_idaapi.BADADDR, l_addr):
-                break
-
-        if l_ea == _ida_idaapi.BADADDR and arg_description == "":
+        if arg_description == "" and not l_has_bookmark:
             log_print("We got a delete bookmark on an ea that does not have a bookmark, ignoring", arg_type="WARNING")
             return ""
 
-        _ida_idc.mark_position(ea=l_addr, lnnum=0, x=0, y=0, slot=bookmark_slot, comment=arg_description)
+        if l_slot == -1: # Do NOT overwrite a bookmark on some other address
+            log_print(f"All {_G_MAX_BOOKMARKS} bookmark slots are used, delete some bookmarks first", arg_type="ERROR")
+            return None
 
-    if arg_description == "": # This means to delete a bookmark
-        return ""
+        _ida_idc.mark_position(ea=l_addr, lnnum=0, x=0, y=0, slot=l_slot, comment=arg_description)
+        if arg_description == "": return "" # The bookmark is deleted
+        l_has_bookmark = True
 
-    for bookmark_slot in range(0, 1024):
-        l_ea = _ida_idc.get_marked_pos(bookmark_slot)
-        if l_ea == l_addr:
-            return _ida_idc.get_mark_comment(bookmark_slot)
-        if l_ea == _ida_idaapi.BADADDR:
-            log_print(f"ida_idc.get_marked_pos({bookmark_slot}) returned BADADDR", arg_type="ERROR")
-            return ""
-
-    return None # We should never get there
+    return (_ida_idc.get_mark_comment(l_slot) or "") if l_has_bookmark else ""
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def bookmarks(arg_debug: bool = False) -> Optional[List[Tuple[int, str]]]:
@@ -2715,18 +3093,21 @@ def bookmarks(arg_debug: bool = False) -> Optional[List[Tuple[int, str]]]:
     @return List[(ea: int, description: str)]
     '''
     res = []
-    for bookmark_slot in range(0, 1024):
-        l_ea = _ida_idc.get_marked_pos(bookmark_slot)
+    for l_slot in range(0, _G_MAX_BOOKMARKS):
+        l_ea = _ida_idc.get_marked_pos(l_slot)
         if l_ea == _ida_idaapi.BADADDR:
-            log_print(f"ida_idc.get_marked_pos({bookmark_slot}) returned BADADDR", arg_actually_print=arg_debug, arg_type="ERROR")
+            log_print(f"Slot {l_slot} is empty --> no more bookmarks", arg_debug)
             break # IDA does compress the list so the first empty is the marker for "no more bookmarks"
-        res.append((l_ea, _ida_idc.get_mark_comment(bookmark_slot)))
+        res.append((l_ea, _ida_idc.get_mark_comment(l_slot) or ""))
 
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _struct_comments(arg_debug: bool = False) -> str:
-    ''' When setting a comment on a struct member, you can use the ///< instead of the normal // in the c-style edit window '''
+    ''' When setting a comment on a struct member, you can use the ///< instead of the normal // in the c-style edit window
+
+    @return A text that explains how it works
+    '''
     # TODO: Maybe have a better example? Like in export_h_file() ?
     return "When setting a comment on a struct member, you can use the ///< instead of the normal // in the c-style edit window"
 
@@ -2738,7 +3119,13 @@ def _ea_to_hexrays_insn(arg_ea: EvaluateType,
                         arg_force_fresh_decompilation: bool = False,
                         arg_debug: bool = False
                         ) -> Optional[_ida_hexrays.cinsn_t]:
-    ''' Internal function. The decompiled AST is made up of ida_hexrays.cinsn_t, this function finds the correct ida_hexrays.cinsn_t given an EA (Effective Address) '''
+    ''' Internal function. The decompiled AST is made up of ida_hexrays.cinsn_t, this function finds the correct ida_hexrays.cinsn_t given an EA (Effective Address)
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
+    @param arg_force_fresh_decompilation Set to True to throw away the cached decompilation and decompile the function again
+    @return The instruction, None if no line in the pseudocode matches the address
+    '''
     l_addr = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
         log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the IDB", arg_type="ERROR")
@@ -2750,32 +3137,33 @@ def _ea_to_hexrays_insn(arg_ea: EvaluateType,
         return None
 
     # OBS! I know there is a shorter and faster way with arg_cached_cfunc.eamap.get(ea, None) but I used the long code to have debug output during development
-    ea: int
-    vector_of_insn: List[_ida_hexrays.cinsn_t]
-    for ea, vector_of_insn in arg_cached_cfunc.eamap.items(): # eamap maps ea_t --> vector<ida_hexrays.cinsn_t>.
-        vector_idx = 0
+    l_ea: int
+    l_vector_of_insn: List[_ida_hexrays.cinsn_t]
+    for l_ea, l_vector_of_insn in arg_cached_cfunc.eamap.items(): # eamap maps ea_t --> vector<ida_hexrays.cinsn_t>.
+        l_vector_index = 0
         res: _ida_hexrays.cinsn_t = _ida_hexrays.cinsn_t()
 
-        for insn in vector_of_insn: # This can be multiple insn but they can be wrong. How to find the correct one? This is most probably a bug in IDA cause I get vectors that look like <return -1, call function, return -1> where the call is the expected and the "return -1"s are wrong
+        for l_insn in l_vector_of_insn: # This can be multiple insn but they can be wrong. How to find the correct one? This is most probably a bug in IDA cause I get vectors that look like <return -1, call function, return -1> where the call is the expected and the "return -1"s are wrong
             if arg_debug:
-                if insn.is_epilog():
-                    log_print(f"ea: {ea:x} is INS_EPILOG", arg_debug)
+                if l_insn.is_epilog():
+                    log_print(f"ea: {l_ea:x} is INS_EPILOG", arg_debug)
                     continue
-                log_print(f"ea: {ea:x} --> insn.ea: {insn.ea:x} --> vector_idx: {vector_idx} --> {_ida_lines.tag_remove(insn.print1(None))}", arg_debug)
-                vector_idx += 1
-            if ea == l_addr:
-                log_print(f"Match l_addr: 0x{l_addr:x} --> take the longest (most info) and return that. len(vector_of_insn): {len(vector_of_insn)}", arg_debug)
-                if insn.is_epilog():
+                log_print(f"ea: {l_ea:x} --> insn.ea: {l_insn.ea:x} --> l_vector_index: {l_vector_index} --> {_ida_lines.tag_remove(l_insn.print1(None))}", arg_debug)
+                l_vector_index += 1
+            if l_ea == l_addr:
+                log_print(f"Match l_addr: 0x{l_addr:x} --> take the longest (most info) and return that. len(l_vector_of_insn): {len(l_vector_of_insn)}", arg_debug)
+                if l_insn.is_epilog():
                     log_print(f"l_addr 0x{l_addr:x} is epilog", arg_debug)
                     continue
-                res = insn if len(str(insn)) > len(str(res)) else res
+                res = l_insn if len(str(l_insn)) > len(str(res)) else res
                 log_print(f"res: {res}", arg_debug)
                 log_print(f"res.ea: {_hex_str_if_int(res.ea)}", arg_debug)
 
-            if ea > l_addr:
-                log_print(f"ea: 0x{ea:x} > l_addr: 0x{l_addr:x} means we are past our address we are looking for", arg_debug)
+            if l_ea > l_addr:
+                log_print(f"ea: 0x{l_ea:x} > l_addr: 0x{l_addr:x} means we are past our address we are looking for", arg_debug)
                 return None
         if res.ea != _ida_idaapi.BADADDR:
+            _keep_cfunc_alive(res, arg_cached_cfunc)
             return res
 
     log_print("Reached a point where I return None", arg_debug, arg_type="WARNING")
@@ -2783,7 +3171,12 @@ def _ea_to_hexrays_insn(arg_ea: EvaluateType,
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def decompiler_line(arg_ea: EvaluateType, arg_cached_cfunc: Optional[_ida_hexrays.cfuncptr_t] = None, arg_debug: bool = False) -> str:
-    ''' Sometimes you want only 1 line from the decompilation. See example in my plugins show_global_xrefs_hx.py and xor_finder.py '''
+    ''' Sometimes you want only 1 line from the decompilation. See example in my plugins show_global_xrefs_hx.py and xor_finder.py
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
+    @return The line as text without color codes, "<<< ... >>>" if something failed
+    '''
 
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
@@ -2821,6 +3214,12 @@ def function_prototype(arg_function_name_or_ea: EvaluateType,
                        ) -> str:
     ''' Returns the function prototype including the function name and the comments as 1 line.
     You can use str(get_type(ea)) but that command will NOT give the comments.
+
+    @param arg_function_name_or_ea Any address in the function or the name of the function, see EvaluateType
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
+    @param arg_allow_comments Set to False to remove the comments
+    @param arg_force_fresh_decompilation Set to True to throw away the cached decompilation and decompile the function again
+    @return The prototype, "<<< Error: No type found >>>" if it failed
     '''
 
     if arg_force_fresh_decompilation or arg_cached_cfunc is None:
@@ -2848,6 +3247,8 @@ def function_prototype(arg_function_name_or_ea: EvaluateType,
 def _idaapi_get_func_name(arg_ea: int) -> str:
     ''' Wrapper for ida_funcs.get_func_name()
     IDA Bug: The docstring say "@return: length of the function name" which is wrong
+
+    @param arg_ea Any address in the function
     '''
     return _ida_funcs.get_func_name(arg_ea) or  ""
 
@@ -2863,14 +3264,16 @@ def name(arg_ea: Union[EvaluateType, _ida_hexrays.lvar_t], # lvar_t is not in Ev
     ''' Gets or sets the name at the given EA (Effective Address)
 
     To remove a name (and give the function a name that IDA picks, use arg_set_name = ""
+    @param arg_ea An address, name, label, register or expression (see EvaluateType) or a variable from the decompiler
+    @param arg_set_name The new name, None --> only read the name
+    @param arg_flags Flags from ida_name.SN_*, only used when a name is set
     @param arg_force: If the name exists, then append functionname_X incremental. Same as "Rename global item" in the decompiler.
     @param arg_demangle_name: Return the long demangled name instead of the mangled name
     @param arg_as_listing: Return the name exactly as the listing shows it (short demangled form, in IDA 9.5+ in backticks if it could merge with the text around it). Takes precedence over arg_demangle_name
 
-    @return The name as str
+    @return The name as str, None if arg_ea could not be resolved or if the name could not be set
 
     Replacement for ida_name.get_name_ea() and ida_name.set_name()
-
     '''
     # TODO: This will not work with setting name on lvar_t, modinfo_t, ida_ua_op_t, segment_t
     if isinstance(arg_ea, _ida_hexrays.lvar_t):
@@ -2903,6 +3306,8 @@ def name(arg_ea: Union[EvaluateType, _ida_hexrays.lvar_t], # lvar_t is not in Ev
         if not res and arg_force:
             res = _ida_name.force_name(l_addr, arg_set_name) # If the name exists, then append functionname_X incremental
             log_print(f"ida_name.force_name() returned {res}", arg_debug)
+        if not res:
+            log_print(f"Could not set the name '{arg_set_name}' at 0x{l_addr:x}. If the name is used by another address, then try arg_force=True", arg_type="ERROR")
 
     l_address_formatstring = "016X" if input_file.bits == 64 else "08X"
 
@@ -2919,7 +3324,7 @@ def name(arg_ea: Union[EvaluateType, _ida_hexrays.lvar_t], # lvar_t is not in Ev
             l_name = _idaapi_demangle_name(l_function_name, 0, _ida_name.DQT_FULL) or l_function_name
         if not l_diff:
             return l_name
-        return f"{l_name} + 0x{l_diff:x}"
+        return f"{l_name} {'+' if l_diff > 0 else '-'} 0x{abs(l_diff):x}" # Negative: a function tail (chunk) can be before the start of the function
 
     if arg_as_listing:
         l_name = _idaapi_get_listing_name(l_addr)
@@ -2950,7 +3355,7 @@ def _idaapi_get_listing_name(arg_ea: int) -> str:
     return _ida_name.get_short_name(arg_ea) or ""
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-def _idaapi_demangle_name(arg_name: str, arg_disable_mask: int, arg_demreq=_ida_name.DQT_FULL) -> str:
+def _idaapi_demangle_name(arg_name: str, arg_disable_mask: int, arg_demreq: int = _ida_name.DQT_FULL) -> str:
     ''' Wrapper around ida_name.demangle_name()
     IDA bug: Docstring say "demangle_name(name, disable_mask, demreq=DQT_FULL) -> int32" which is wrong
     In idc.py, we can read "If the input name cannot be demangled, returns None"
@@ -3013,6 +3418,14 @@ def comment(arg_ea: EvaluateType,
     5. function repeatable comment
 
     arg_type_of_comment is one of ida_hexrays.ITP_* where _ida_hexrays.ITP_BLOCK1 is the line above. Default is None --> test all and take the first one working
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_set_comment The new comment, empty string deletes the comment. None --> only read the comment
+    @param arg_add_source Set to False to get only the text, without "[decompiler];" etc. after each comment
+    @param arg_oneliner Set to True to replace every newline with "; "
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
+    @param arg_type_of_comment Where in the decompiler the comment is placed, see above
+    @return The comment(s) at the address after the change, empty string if there is none. None if the comment could not be set
     '''
 
     if arg_set_comment is not None:
@@ -3025,7 +3438,12 @@ def comment(arg_ea: EvaluateType,
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _comment_get_decompiler(arg_ea: int, arg_cached_cfunc: Optional[_ida_hexrays.cfuncptr_t] = None, arg_debug: bool = False) -> str:
-    ''' Internal function. Only the decompiler comment(s) on the given address, joined with "; " '''
+    ''' Internal function. Only the decompiler comment(s) on the given address, joined with "; "
+
+    @param arg_ea The address
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
+    @return The comment(s), empty string if there is none
+    '''
     if arg_ea == _ida_idaapi.BADADDR:
         return ""
     if not arg_cached_cfunc and is_code(arg_ea):
@@ -3034,14 +3452,14 @@ def _comment_get_decompiler(arg_ea: int, arg_cached_cfunc: Optional[_ida_hexrays
         return ""
 
     l_parts: List[str] = []
-    insn: Optional[_ida_hexrays.cinsn_t] = _ea_to_hexrays_insn(arg_ea, arg_cached_cfunc, arg_debug=arg_debug)
-    if insn and not insn.is_epilog():
+    l_insn: Optional[_ida_hexrays.cinsn_t] = _ea_to_hexrays_insn(arg_ea, arg_cached_cfunc, arg_debug=arg_debug)
+    if l_insn and not l_insn.is_epilog():
         l_comments: Optional[_ida_hexrays.user_cmts_t] = _ida_hexrays.restore_user_cmts(arg_cached_cfunc.entry_ea)
         if l_comments is not None:
             l_tree_location: _ida_hexrays.treeloc_t
             for l_tree_location, l_comment in l_comments.items(): # tree_location == treeloc_t
                 log_print(f"tree_location.ea: 0x{l_tree_location.ea:x} --> {str(l_comment)}", arg_debug)
-                if l_tree_location.ea == insn.ea:
+                if l_tree_location.ea == l_insn.ea:
                     l_parts.append(str(l_comment).strip()) # There can be many comment on the same address, like after the ; and on the line before
             _ida_hexrays.user_cmts_free(l_comments)
     return "; ".join(l_parts)
@@ -3052,48 +3470,48 @@ def _comment_get(arg_ea: EvaluateType,
                 arg_add_source: bool = True,
                 arg_oneliner: bool = False,
                 arg_debug: bool = False) -> str:
-    ''' Internal function. Use comment() instead '''
+    ''' Internal function. Use comment() instead
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
+    @param arg_add_source If True, then the comments look like: "my comment [decompiler]; my comment [disassembly];" otherwise: "my comment; my comment"
+    @param arg_oneliner Set to True to replace every newline with "; "
+    @return The comment(s), empty string if there is none
+    '''
 
     l_addr = address(arg_ea, arg_debug=arg_debug)
-    res = _comment_get_decompiler(l_addr, arg_cached_cfunc=arg_cached_cfunc, arg_debug=arg_debug)
-    if res:
-        res += "; "
-        if arg_add_source:
-            res += " [decompiler]; "
+    l_function: Optional[_ida_funcs.func_t] = _ida_funcs.get_func(l_addr)
+    l_comments: List[Tuple[Optional[str], str]] = [ # (comment, source)
+        (_comment_get_decompiler(l_addr, arg_cached_cfunc=arg_cached_cfunc, arg_debug=arg_debug), "decompiler"),
+        (_ida_bytes.get_cmt(l_addr, False), "disassembly"),
+        (_ida_bytes.get_cmt(l_addr, True), "disassembly repeatable"),
+        (_ida_funcs.get_func_cmt(l_function, False) if l_function is not None else None, "function"),
+        (_ida_funcs.get_func_cmt(l_function, True) if l_function is not None else None, "function repeatable")]
 
-    # No decompiler comments, let's try the old ones
-    l_is_repeatable = False
-    l_disassembly_comment = _ida_bytes.get_cmt(l_addr, l_is_repeatable) # Get the comment on that line
-    if l_disassembly_comment:
-        res += l_disassembly_comment
-        if arg_add_source:
-            res += " [disassembly]; "
-
-    l_is_repeatable = True
-    _disassembly_comment_repeatable = _ida_bytes.get_cmt(l_addr, l_is_repeatable)
-    if _disassembly_comment_repeatable:
-        res += _disassembly_comment_repeatable
-        if arg_add_source:
-            res += " [disassembly repeatable]; "
-
-    l_is_repeatable = False
-    _function_comment = _ida_funcs.get_func_cmt(_ida_funcs.get_func(l_addr), l_is_repeatable)
-    if _function_comment:
-        res += _function_comment
-        if arg_add_source:
-            res += " [function]; "
-
-    l_is_repeatable = True
-    _function_comment_repeatable = _ida_funcs.get_func_cmt(_ida_funcs.get_func(l_addr), l_is_repeatable)
-    if _function_comment_repeatable:
-        res += _function_comment_repeatable
-        if arg_add_source:
-            res += " [function repeatable]; "
+    if arg_add_source:
+        res = " ".join(f"{l_comment} [{l_source}];" for l_comment, l_source in l_comments if l_comment)
+    else:
+        res = "; ".join(l_comment for l_comment, _ in l_comments if l_comment)
 
     if arg_oneliner:
         res = res.replace('\n', '; ')
 
     return res.strip()
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _decompiler_comment_is_orphan(arg_cfunc: _ida_hexrays.cfuncptr_t, arg_tree_location: _ida_hexrays.treeloc_t) -> bool:
+    ''' Internal function. An orphan comment is saved in the IDB but the decompiler can't show it since there is nothing at that place (ida_hexrays.treeloc_t) in the pseudocode.
+    cfunc_t.has_orphan_cmts() only says if there is ANY orphan comment in the function, this function checks one comment.
+
+    @param arg_cfunc The function, must be decompiled AFTER the comment was set
+    @param arg_tree_location The place of the comment
+    @return True if the comment exists but is not shown, otherwise False
+    '''
+    for l_tree_location, l_comment in arg_cfunc.user_cmts.items(): # type: ignore[union-attr]
+        log_print(f"comment at 0x{l_tree_location.ea:x} with itp {l_tree_location.itp}", False) # Only checks if the user wants to abort (abort.ida in the clipboard)
+        if l_tree_location.ea == arg_tree_location.ea and l_tree_location.itp == arg_tree_location.itp:
+            return not l_comment.used
+    return False
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _comment_set_decompiler(arg_ea: EvaluateType,
@@ -3104,6 +3522,9 @@ def _comment_set_decompiler(arg_ea: EvaluateType,
                 ) -> bool:
     ''' Internal function. Use comment() instead
     This function sets the decompiler comment
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_comment The new comment, empty string deletes the comment
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
     @param arg_type_of_comment is one of ida_hexrays.ITP_* where ida_hexrays.ITP_BLOCK1 is the line above (same as pressing INSERT)
 
     @return True if everything is OK, False otherwise
@@ -3149,18 +3570,27 @@ def _comment_set_decompiler(arg_ea: EvaluateType,
     if ida_version() >= 900:
         l_dict_of_types_of_comments[_ida_hexrays.ITP_TRY] = "TRY" # New in IDA 9.0
 
-    if arg_type_of_comment:
+    if arg_type_of_comment is not None: # OBS! ida_hexrays.ITP_EMPTY == 0
         if arg_type_of_comment not in l_dict_of_types_of_comments:
             log_print(f"arg_type_of_comment: {arg_type_of_comment} is not valid. It should be one of ida_hexrays.ITP_*", arg_type="ERROR")
             return False
 
         l_dict_of_types_of_comments = {l_key: l_value for l_key, l_value in l_dict_of_types_of_comments.items() if arg_type_of_comment == l_key}
 
+    if not arg_comment: # Delete the comment. We don't know which of the types it was created with so delete them all
+        for l_itp in l_dict_of_types_of_comments:
+            l_tree_location.itp = l_itp
+            arg_cached_cfunc.set_user_cmt(l_tree_location, "") # type: ignore[union-attr]
+        arg_cached_cfunc.save_user_cmts() # type: ignore[union-attr]
+        return decompile(l_addr, arg_force_fresh_decompilation=True, arg_debug=arg_debug) is not None # Forced refresh
+
     # The following for loop is REALLY ugly but I can't find any better way to do this :-(
+    # OBS! Never call del_orphan_cmts() here, that deletes ALL orphan comments in the function and that includes comments that the user has written
     l_decompiler_comment_set_ok = False
     for l_itp in l_dict_of_types_of_comments:
         log_print(f"testing: arg_cached_cfunc.set_user_cmt(_addr = 0x{l_tree_location.ea:x}, itp = {l_dict_of_types_of_comments[l_itp]}, comment = '{arg_comment}')", arg_debug)
         l_tree_location.itp = l_itp
+        l_old_comment: str = arg_cached_cfunc.get_user_cmt(l_tree_location, _ida_hexrays.RETRIEVE_ALWAYS) or "" # type: ignore[union-attr]
         arg_cached_cfunc.set_user_cmt(l_tree_location, arg_comment) # type: ignore[union-attr]
         arg_cached_cfunc.save_user_cmts() # type: ignore[union-attr]
         arg_cached_cfunc = decompile(l_addr, arg_force_fresh_decompilation=True) # Forced refresh
@@ -3168,12 +3598,11 @@ def _comment_set_decompiler(arg_ea: EvaluateType,
             log_print("Decompilation failed", arg_type="ERROR")
             return False
 
-        if not arg_cached_cfunc.has_orphan_cmts(): # type: ignore[union-attr]
+        if not _decompiler_comment_is_orphan(arg_cached_cfunc, l_tree_location):
             l_decompiler_comment_set_ok = True
-            arg_cached_cfunc.save_user_cmts() # type: ignore[union-attr]
             log_print(f"arg_cached_cfunc.set_user_cmt(_addr = 0x{l_tree_location.ea:x}, itp = {l_dict_of_types_of_comments[l_itp]}, comment = '{arg_comment}') worked!", arg_debug)
             break
-        arg_cached_cfunc.del_orphan_cmts()
+        arg_cached_cfunc.set_user_cmt(l_tree_location, l_old_comment) # Put back what was there before, "" deletes our comment
         arg_cached_cfunc.save_user_cmts()
 
     if not l_decompiler_comment_set_ok:
@@ -3189,6 +3618,9 @@ def _comment_set_disassembly(arg_ea: EvaluateType,
                 ) -> bool:
     ''' Internal function. Use comment(). This function sets the comment in the disassembly view
 
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_comment The new comment, empty string deletes the comment
+    @param arg_repeatable Set to True to set the repeatable comment, that is also shown at all places that refer to this address
     @return True if everything is OK, False otherwise
     '''
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
@@ -3207,6 +3639,9 @@ def _comment_set(arg_ea: EvaluateType,
                 ) -> bool:
     ''' Internal function. Use comment(). Comments can be set at many different levels at the same address.
     This function sets the decompiler comment (if possible) and the disassembly view.
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_comment The new comment, empty string deletes the comment
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
     @param arg_type_of_comment is one of ida_hexrays.ITP_* where ida_hexrays.ITP_BLOCK1 is the line above (same as pressing INSERT)
 
     @return True if everything is OK, False otherwise
@@ -3222,6 +3657,11 @@ def _comment_append(arg_ea: EvaluateType, arg_comment: str, arg_cached_cfunc: Op
     ''' Comments can be set at many different levels at the same address.
     This function appends to the decompiler comment (if possible) and appends to the disassembly view
     If the comment you are appending already exists as comment at that address, then we do NOT append it again but still return True.
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_comment The text to append
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
+    @return True if everything is OK, False otherwise
     '''
 
     # Each level is appended to on its own. (Reading the merged comment from _comment_get() and writing that back would copy
@@ -3249,7 +3689,9 @@ def _comment_append(arg_ea: EvaluateType, arg_comment: str, arg_cached_cfunc: Op
 def function_is_library_function(arg_ea: EvaluateType, arg_heavy_analysis: bool = False, arg_debug: bool = False) -> Optional[bool]:
     ''' Is the given EA (Effective Address) in a function IDA thinks is a library function that was compiled in?
 
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
     @param arg_heavy_analysis (NOT YET IMPLEMENTED!) Do some checks that can take long time
+    @return True/False, None if there is no function at arg_ea
     '''
 
     # TODO: "heavy analysis" --> heuristic checks (if the function is not already marked as libfunc) that checks:
@@ -3283,30 +3725,40 @@ def functions(arg_allow_library_functions: bool = True, arg_debug: bool = False)
     ''' List of functions in the program.
     Can be used to filter out library functions
 
+    @param arg_allow_library_functions Set to False to skip the functions IDA has recognized as library functions
     @return List[function_start_address: int]
     '''
     l_all_functions: List[int] = []
-    for func_addr in _idautils.Functions():
-        log_print(f"Function at 0x{func_addr:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
-        l_all_functions.append(func_addr)
+    for l_func_addr in _idautils.Functions():
+        log_print(f"Function at 0x{l_func_addr:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
+        l_all_functions.append(l_func_addr)
 
     if arg_allow_library_functions:
         return l_all_functions
 
-    return [func for func in l_all_functions if not function_is_library_function(func, arg_debug=arg_debug)]
+    return [l_func for l_func in l_all_functions if not function_is_library_function(l_func, arg_debug=arg_debug)]
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def imports(arg_debug: bool = False) -> Dict[str, Dict[str, Tuple[int, int]]]:
     ''' Returns a dict with key: the module name and as value: another dict
     with key: function_name, value: tuple (function_ea, function_ordinal)
     ex: {'KERNEL32': {'CreateFileW': (0xaabbccdd, 0)}}
+
+    @return Dict[module name: str, Dict[function name: str, (address: int, ordinal: int)]]
     '''
 
-    l_tmp_imported_function_info_dict = {}
-    res = {}
+    l_tmp_imported_function_info_dict: Dict[str, Tuple[int, int]] = {}
+    res: Dict[str, Dict[str, Tuple[int, int]]] = {}
 
-    def __import_callback(arg_ea, arg_name, arg_ordinal):
-        ''' Called by ida_nalt.enum_import_names() for every imported function in the current module. Returns True to continue the enumeration '''
+    def _import_callback(arg_ea: int, arg_name: Optional[str], arg_ordinal: int) -> bool:
+        ''' Called by ida_nalt.enum_import_names() for every imported function in the current module.
+
+        @param arg_ea The address of the import
+        @param arg_name The name of the function, None if it's imported by ordinal
+        @param arg_ordinal The ordinal, 0 if it's imported by name
+        @return True to continue the enumeration
+        '''
+        log_print(f"Imported function: {arg_name} at 0x{arg_ea:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
         if arg_name is None:
             arg_name = f"no_function_name_ordinal_{arg_ordinal}"
 
@@ -3315,10 +3767,10 @@ def imports(arg_debug: bool = False) -> Dict[str, Dict[str, Tuple[int, int]]]:
 
     l_num_imported_modules = _ida_nalt.get_import_module_qty()
     for i in range(0, l_num_imported_modules):
-        l_module_name = _ida_nalt.get_import_module_name(i)
+        l_module_name = _ida_nalt.get_import_module_name(i) or "" # None if the module has no name
         log_print(f"Found imported module: {l_module_name} with index {i}", arg_debug)
-        _ida_nalt.enum_import_names(i, __import_callback)
-        res[l_module_name] = l_tmp_imported_function_info_dict
+        _ida_nalt.enum_import_names(i, _import_callback)
+        res.setdefault(l_module_name, {}).update(l_tmp_imported_function_info_dict) # The same module can be in the list more than once, e.g. as a normal import and as a delay import
         # log_print(f"Module: {module_name} have the following imports: {[function_name for function_name in res[module_name]]}", arg_debug)
         l_tmp_imported_function_info_dict = {}
 
@@ -3326,9 +3778,16 @@ def imports(arg_debug: bool = False) -> Dict[str, Dict[str, Tuple[int, int]]]:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def exports(arg_debug: bool = False) -> Dict[int, Tuple[int, int, str]]:
-    ''' Get all exported functions including start/entrypoint. The dict returned is Dict[ea: int, (index: int, ordinal: int, name: str)] '''
+    ''' Get all exported functions including start/entrypoint.
+
+    OBS! There is only one entry per address. If a function is exported with many names (e.g. NtClose and ZwClose in ntdll.dll) then you get the last one,
+    use idautils.Entries() if you need all of them
+
+    @return Dict[ea: int, (index: int, ordinal: int, name: str)]
+    '''
     res = {}
     for l_index, l_ordinal, l_ea, l_name in _idautils.Entries():
+        log_print(f"Export {l_index}: '{l_name}' at 0x{l_ea:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
         if l_name is None: l_name = name(l_ea) # TODO: IDA (at least) 9.2 gives invalid names in e.g. ntoskrnl.exe
         if l_name is None: l_name = f"<<< no name found for ordinal 0x{l_ordinal:x} >>>"
         res[l_ea] = (l_index, l_ordinal, l_name)
@@ -3340,7 +3799,16 @@ def _read_write_int(arg_ea: EvaluateType, arg_set_value: Optional[EvaluateType],
     ''' Internal helper for byte(), word(), dword() and qword().
     Reads an integer of arg_bits from memory. If no memory is active, then read from the IDB.
     If arg_set_value is set, then write that value first and return the new value.
-    Accepts both signed and unsigned values (e.g. -1 --> 0xFF for a byte) '''
+    Accepts both signed and unsigned values (e.g. -1 --> 0xFF for a byte)
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_set_value The value to write, None --> only read
+    @param arg_bits The size of the integer in bits
+    @param arg_name The name of the type, only used in the log
+    @param arg_getter The function that reads the value, called with the address
+    @param arg_patcher The function that writes the value, called with the address and the value
+    @return The value as an unsigned int, None if it failed
+    '''
 
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
@@ -3373,6 +3841,10 @@ def byte(arg_ea: EvaluateType, arg_set_value: Optional[EvaluateType] = None, arg
     Replacement for ida_bytes.get_byte() and ida_bytes.patch_byte()
 
     OBS! See ida_idd.dbg_read_memory(ea, size) for some other memory read
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_set_value If set, then write this value first. Negative values are OK, e.g. -1 --> all bits set
+    @return The value as an unsigned int, None if it failed
     '''
     return _read_write_int(arg_ea, arg_set_value, 8, "BYTE", _ida_bytes.get_byte, _ida_bytes.patch_byte, arg_debug=arg_debug)
 
@@ -3384,6 +3856,10 @@ def word(arg_ea: EvaluateType, arg_set_value: Optional[EvaluateType] = None, arg
     Replacement for ida_bytes.get_word() and ida_bytes.patch_word()
 
     OBS! See ida_idd.dbg_read_memory(ea, size) for some other memory read
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_set_value If set, then write this value first. Negative values are OK, e.g. -1 --> all bits set
+    @return The value as an unsigned int, None if it failed
     '''
     return _read_write_int(arg_ea, arg_set_value, 16, "WORD", _ida_bytes.get_word, _ida_bytes.patch_word, arg_debug=arg_debug)
 
@@ -3395,6 +3871,10 @@ def dword(arg_ea: EvaluateType, arg_set_value: Optional[EvaluateType] = None, ar
     Replacement for ida_bytes.get_dword() and ida_bytes.patch_dword()
 
     OBS! See ida_idd.dbg_read_memory(ea, size) for some other memory read
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_set_value If set, then write this value first. Negative values are OK, e.g. -1 --> all bits set
+    @return The value as an unsigned int, None if it failed
     '''
     return _read_write_int(arg_ea, arg_set_value, 32, "DWORD", _ida_bytes.get_dword, _ida_bytes.patch_dword, arg_debug=arg_debug)
 
@@ -3406,6 +3886,10 @@ def qword(arg_ea: EvaluateType, arg_set_value: Optional[EvaluateType] = None, ar
     Replacement for ida_bytes.get_qword() and ida_bytes.patch_qword()
 
     OBS! See ida_idd.dbg_read_memory(ea, size) for some other memory read
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_set_value If set, then write this value first. Negative values are OK, e.g. -1 --> all bits set
+    @return The value as an unsigned int, None if it failed
     '''
     return _read_write_int(arg_ea, arg_set_value, 64, "QWORD", _ida_bytes.get_qword, _ida_bytes.patch_qword, arg_debug=arg_debug)
 
@@ -3417,6 +3901,10 @@ def oword(arg_ea: EvaluateType, arg_set_value: Optional[EvaluateType] = None, ar
     IDA has no get_oword() / patch_oword(), so this uses generic byte access with the byte order of the IDB
 
     OBS! See ida_idd.dbg_read_memory(ea, size) for some other memory read
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_set_value If set, then write this value first. Negative values are OK, e.g. -1 --> all bits set
+    @return The value as an unsigned int, None if it failed
     '''
     l_getter, l_patcher = _make_generic_accessors(128)
     return _read_write_int(arg_ea, arg_set_value, 128, "OWORD", l_getter, l_patcher, arg_debug=arg_debug)
@@ -3428,10 +3916,17 @@ def read_bytes(arg_ea: EvaluateType, arg_len: EvaluateType, arg_debug: bool = Fa
     Replacement for ida_bytes.get_bytes()
 
     OBS! See ida_idd.dbg_read_memory(ea, size) for some other memory read
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_len The number of bytes to read
+    @return The bytes, None if it failed. OBS! Bytes that have no value (e.g. in .bss or after the end of the segment) are read as 0xFF
     '''
     l_len: Optional[int] = eval_expression(arg_len, arg_debug=arg_debug)
     if l_len is None:
         log_print(f"arg_len is invalid. arg_len: '{arg_len}' could not be parsed by eval_expression()", arg_type="ERROR")
+        return None
+    if l_len < 0:
+        log_print(f"arg_len can't be negative, got {l_len}", arg_type="ERROR")
         return None
     if l_len == 0:
         log_print("arg_len is 0. This is very strange.", arg_debug, arg_type="WARNING")
@@ -3465,6 +3960,10 @@ def write_bytes(arg_ea: EvaluateType, arg_buf: Union[BufferType, int], arg_debug
     ''' Write bytes (or hex string) to the IDB. OBS! The IDB might not match the file on disk or in active memory.
     Use ida_bytes.get_original_byte() to get back the bytes
     Replacement for ida_bytes.patch_bytes()
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_buf What to write: bytes, one byte as an int or hex text, e.g. "90 90". See hex_parse()
+    @return True if everything is OK, False otherwise. OBS! Nothing is written if arg_buf is a text without any hex bytes
     '''
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
@@ -3477,16 +3976,16 @@ def write_bytes(arg_ea: EvaluateType, arg_buf: Union[BufferType, int], arg_debug
         else:
             log_print(f'arg_buf is an int: {_hex_str_if_int(arg_buf)} but I need a buffer to write. (I actually am OK with a byte <= 0xFF also)', arg_type="ERROR")
             return False
-    elif isinstance(arg_buf, bytes):
-        l_buf = arg_buf
+    elif isinstance(arg_buf, (bytes, bytearray)):
+        l_buf = bytes(arg_buf)
     else:
         l_temp = hex_parse(arg_buf, arg_debug=arg_debug)
-        if l_temp is None:
-            log_print("hex_parse() failed.", arg_type="ERROR")
+        if arg_buf and not l_temp:
+            log_print(f"Nothing is written, I can't find any hex bytes in arg_buf: '{arg_buf}'. Use write_string() to write text", arg_type="ERROR")
             return False
-        parsed_hex: str = " ".join(l_temp)
-        log_print(f"addr: {l_addr:x}, bytes: {parsed_hex}", arg_debug)
-        l_buf = bytes.fromhex(parsed_hex)
+        l_parsed_hex: str = " ".join(l_temp)
+        log_print(f"addr: {l_addr:x}, bytes: {l_parsed_hex}", arg_debug)
+        l_buf = bytes.fromhex(l_parsed_hex)
     _ida_bytes.patch_bytes(l_addr, l_buf)
     l_written_bytes = read_bytes(l_addr, len(l_buf), arg_debug=arg_debug)
     res = l_written_bytes == l_buf
@@ -3538,6 +4037,10 @@ def bytes_smart_delete(arg_ea: EvaluateType, arg_len: EvaluateType, arg_debug: b
     OBS! Only working smart on Intel. On other architectures, it just writes 0x00.
 
     If one wants to make this function smarter, see <https://en.wikipedia.org/wiki/NOP_(code)>
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_len The number of bytes to delete, must be at least 1
+    @return True if everything is OK, False if the bytes could not be written, None if the arguments are not valid
       '''
     l_start_addr = address(arg_ea, arg_debug=arg_debug)
     if l_start_addr == _ida_idaapi.BADADDR:
@@ -3549,8 +4052,12 @@ def bytes_smart_delete(arg_ea: EvaluateType, arg_len: EvaluateType, arg_debug: b
         log_print("eval_expression(arg_len) failed", arg_type="ERROR")
         return None
 
-    l_is_code = is_code(arg_ea, arg_debug=arg_debug)
-    l_bytes = read_bytes(arg_ea, arg_len=1, arg_debug=arg_debug)
+    if l_len <= 0:
+        log_print(f"arg_len must be at least 1, got {l_len}", arg_type="ERROR")
+        return None
+
+    l_is_code = is_code(l_start_addr, arg_debug=arg_debug)
+    l_bytes = read_bytes(l_start_addr, arg_len=1, arg_debug=arg_debug)
     if l_bytes is None:
         log_print("read_bytes() failed", arg_type="ERROR")
         return None
@@ -3558,9 +4065,9 @@ def bytes_smart_delete(arg_ea: EvaluateType, arg_len: EvaluateType, arg_debug: b
     l_is_already_nop = l_bytes[0] == 0x90 # Intel NOP == 0x90
 
     if l_is_already_nop or not l_is_code or _ida_idp.ph_get_id() != _ida_idp.PLFM_386: # Only do the smart delete on Intel, thanks to [milankovo](https://github.com/milankovo) <https://github.com/Harding-Stardust/community_base/issues/4>
-        res = write_bytes(arg_ea, arg_buf = "00 " * l_len, arg_debug=arg_debug)
+        res = write_bytes(l_start_addr, arg_buf=b"\x00" * l_len, arg_debug=arg_debug)
     else:
-        res = write_bytes(arg_ea, arg_buf = "90 " * l_len, arg_debug=arg_debug)
+        res = write_bytes(l_start_addr, arg_buf=b"\x90" * l_len, arg_debug=arg_debug)
 
     return res
 
@@ -3719,13 +4226,18 @@ def import_h_file(arg_h_file: str, arg_flags: int = _ida_typeinf.PT_FILE, arg_fo
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _ida_default_type_info_library() -> _ida_typeinf.til_t:
-    ''' Get the local type library - this TIL (Type Information Library) is private for each IDB file '''
+    ''' Get the local type library - this TIL (Type Information Library) is private for each IDB file
+
+    @return The type library
+    '''
     return _ida_typeinf.get_idati()
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _local_types_as_c_types(arg_debug: bool = False) -> Optional[List[str]]:
     ''' Internal function. Get all local types as a list of strings that can be exported to a header file.
     Read more [at Github](https://github.com/idapython/src/blob/ae62cd4df534f18c8c3dc47bd159d50c9822d82d/python/idc.py#L5142)
+
+    @return The lines of the header file, None if it failed
     '''
     class CustomPrinter(_ida_typeinf.text_sink_t):
         ''' Handle the _print calls by putting them into a list '''
@@ -3736,8 +4248,12 @@ def _local_types_as_c_types(arg_debug: bool = False) -> Optional[List[str]]:
             self.lines: List[str] = [] # type: ignore[annotation-unchecked]
 
         @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-        def _print(self, arg_str: str): # IDA BUG: community_base.py:2008:8: W0237: Parameter 'str' has been renamed to 'arg_str' in overriding 'CustomPrinter._print' method (arguments-renamed)
-            ''' Called by ida_typeinf.print_decls() for every piece of text, we save it. Returns 0 to continue '''
+        def _print(self, arg_str: str) -> int: # IDA BUG: community_base.py:2008:8: W0237: Parameter 'str' has been renamed to 'arg_str' in overriding 'CustomPrinter._print' method (arguments-renamed)
+            ''' Called by ida_typeinf.print_decls() for every piece of text, we save it. Returns 0 to continue
+
+            @param arg_str The text
+            @return Always 0
+            '''
             self.lines.append(arg_str)
             return 0
 
@@ -3745,11 +4261,11 @@ def _local_types_as_c_types(arg_debug: bool = False) -> Optional[List[str]]:
     l_flags: int = 0
     l_flags |= _ida_typeinf.PDF_INCL_DEPS
     l_flags |= _ida_typeinf.PDF_DEF_FWD
-    res_of_print_decls: int = _ida_typeinf.print_decls(l_printer, _ida_default_type_info_library(), [], l_flags )
-    if res_of_print_decls < 0: # print_decls() returns the number of types printed (0 is OK: an IDB without local types) or a negative error code
-        log_print(f'ida_typeinf.print_decls() failed with error code {res_of_print_decls}', arg_type="ERROR")
+    l_res_of_print_decls: int = _ida_typeinf.print_decls(l_printer, _ida_default_type_info_library(), [], l_flags )
+    if l_res_of_print_decls < 0: # print_decls() returns the number of types printed (0 is OK: an IDB without local types) or a negative error code
+        log_print(f'ida_typeinf.print_decls() failed with error code {l_res_of_print_decls}', arg_type="ERROR")
         return None
-    log_print(f'Exported {res_of_print_decls} types', arg_debug)
+    log_print(f'Exported {l_res_of_print_decls} types', arg_debug)
 
     return l_printer.lines
 
@@ -3759,6 +4275,7 @@ def export_h_file(arg_h_file: str = "", arg_add_comment_at_top: bool = True, arg
 
         @param arg_h_file The destination file, if empty, then generate input_file.idb_path + ".h"
         @param arg_add_comment_at_top Add a comment field with some info about the file the header file was exported from
+        @return The path to the header file, "<<< Export header file failed >>>" if it failed
 
         Replacement for ida_typeinf.print_decls()
     '''
@@ -3907,6 +4424,7 @@ def string(arg_ea: EvaluateType,
     ''' Reads a string (excluding the NULL terminator) from the IDB that can handle C strings, wide strings (utf-16).
     If you want to force read a string use the functions c_string() or wide_string().
 
+    @param arg_ea The address of the string (see EvaluateType) or an item from strings()
     @param arg_encoding: See ida_nalt.STRTYPE_* for valid values. If you give it a string, I use this as encoding name.
     If None: use the string type IDA has at the address. If the bytes are unknown (not defined), guess C string or UTF-16 from the first bytes WITHOUT changing the IDB
     @param arg_len: Length in BYTES (not characters) to read, 0 --> find the length with ida_bytes.get_max_strlit_length()
@@ -3953,8 +4471,8 @@ def string(arg_ea: EvaluateType,
     if arg_create_string and is_unknown(l_addr, arg_debug=arg_debug): # Only change the IDB when asked to
         log_print(f"address: {_hex_str_if_int(l_addr)} is tagged as unknown, trying to convert it to string", arg_debug)
         if arg_encoding is None:
-            is_unicode: bool = _ida_bytes.create_strlit(l_addr, l_len, _ida_nalt.STRTYPE_C_16)
-            if is_unicode:
+            l_is_unicode: bool = _ida_bytes.create_strlit(l_addr, l_len, _ida_nalt.STRTYPE_C_16)
+            if l_is_unicode:
                 log_print(f"ida_bytes.create_strlit(0x{l_addr:x}, 0x{l_len:x}, ida_nalt.STRTYPE_C_16) OK", arg_debug)
             else:
                 log_print(f"ida_bytes.create_strlit(0x{l_addr:x}, 0x{l_len:x}, ida_nalt.STRTYPE_C_16) failed. Trying with normal C string", arg_debug)
@@ -4066,14 +4584,14 @@ def strings(arg_only_first: int = 100_000, arg_include_synthetic: bool = True, a
     # TODO: Add config to the arguments? Like arg_min_len = 10 ?
     res: List[_idautils.Strings.StringItem] = []
     l_strings = _idautils.Strings() # This is where IDA scans the database (ida_strlist.build_strlist()). TODO: Investigate if ida_domain should be used
-    for string_item in l_strings:
-        if string_item is None: # idautils.Strings yields None if ida_strlist.get_strlist_item_ex() fails, that would fail the validate_return on the whole list
+    for l_string_item in l_strings:
+        if l_string_item is None: # idautils.Strings yields None if ida_strlist.get_strlist_item_ex() fails, that would fail the validate_return on the whole list
             continue
-        if not arg_include_synthetic and _string_item_synthetic_provider(string_item) is not None:
-            log_print(f'Skipping synthetic string at: 0x{string_item.ea:x}', arg_debug)
+        if not arg_include_synthetic and _string_item_synthetic_provider(l_string_item) is not None:
+            log_print(f'Skipping synthetic string at: 0x{l_string_item.ea:x}', arg_debug)
             continue
-        res.append(string_item)
-        log_print(f'Found string at: 0x{string_item.ea:x}', arg_debug) # Also checks the clipboard for the abort string, so a long loop can be stopped
+        res.append(l_string_item)
+        log_print(f'Found string at: 0x{l_string_item.ea:x}', arg_debug) # Also checks the clipboard for the abort string, so a long loop can be stopped
         if len(res) >= arg_only_first:
             break
 
@@ -4097,26 +4615,29 @@ def _string_item_synthetic_provider(arg_string_item: Any) -> Optional[str]:
     if hasattr(arg_string_item, "is_decompiler_string") and arg_string_item.is_decompiler_string(): return "SYNTHSTR_PROVIDER_DECOMPILER" # IDA 9.4 and older only had decompiler strings
     return None
 
-def _strings_profiled():
-    r''' Internal function. Do not use.
-    Profile code to see what is taking most time
-    From the command console: snakeviz C:\temp\strings.prof
+def _strings_profiled() -> None:
+    ''' Internal function. Do not use.
+    Profile strings() to see what is taking most time. The result is saved in the temp directory, the log says how to look at it.
+    Not decorated with @validate_call since that would be in the measurement
     '''
     import cProfile
     import pstats
+    import tempfile
 
-    profiler = cProfile.Profile()
-    profiler.enable()
+    l_profiler = cProfile.Profile()
+    l_profiler.enable()
 
     # Start of code to profile
-    a = strings(arg_debug=True)
-    log_print(str(a))
+    l_strings = strings(arg_debug=True)
+    log_print(str(l_strings))
     # End of code to profile
 
-    profiler.disable()
-    stats = pstats.Stats(profiler).sort_stats('cumtime')
-    stats.print_stats()
-    stats.dump_stats(r'C:\temp\strings.prof')
+    l_profiler.disable()
+    l_stats = pstats.Stats(l_profiler).sort_stats('cumtime')
+    l_stats.print_stats()
+    l_stats_file: str = _os.path.join(tempfile.gettempdir(), "strings.prof")
+    l_stats.dump_stats(l_stats_file)
+    log_print(f'Wrote "{l_stats_file}", look at it with: snakeviz "{l_stats_file}"', arg_type="INFO")
     return
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -4177,6 +4698,12 @@ def assemble(arg_ea: EvaluateType,
 
         This function is not tested properly and is left "as is" since IDA does _NOT_ support 64-bit code
 
+        @param arg_ea An address, name, label, register or expression, see EvaluateType
+        @param arg_line The instruction as text, e.g. "mov eax, 1"
+        @param arg_cs The code segment selector, None --> take it from the segment
+        @param arg_ip The instruction pointer, None --> calculate it from arg_ea
+        @param arg_code_is_32_bit True --> 32-bit code, False --> 16-bit code
+        @param arg_keep_size If the new instruction is smaller than the old one, then fill up with NOP. If it's larger, then nothing is changed and the function fails
         @return The address after the one we assembled, this is so we can use to it in a loop
     '''
     l_addr = address(arg_ea, arg_debug=arg_debug)
@@ -4185,23 +4712,27 @@ def assemble(arg_ea: EvaluateType,
         return None
 
     if arg_ip is None:
-        _t_segment = segment(l_addr, arg_debug=arg_debug)
-        if _t_segment is None:
+        l_t_segment = segment(l_addr, arg_debug=arg_debug)
+        if l_t_segment is None:
             log_print("segment() failed", arg_type="ERROR")
             return None
-        arg_ip = l_addr - (_ida_segment.sel2para(_t_segment.sel) << 4) # This is how idautils.Assemble() does it. I have no idea what is happening here.
+        arg_ip = l_addr - (_ida_segment.sel2para(l_t_segment.sel) << 4) # This is how idautils.Assemble() does it. I have no idea what is happening here.
 
-    NOP = "90" # x64/x86 only
+    NOP: bytes = b"\x90" # x64/x86 only
+    l_original_bytes: Optional[bytes] = None
     if arg_keep_size:
         l_ins = instruction(l_addr)
         if l_ins is None:
             log_print(f"instruction({_hex_str_if_int(l_addr)}) failed", arg_type="ERROR")
             return None
-        instr_size_before = l_ins.size
-        original_bytes = _ida_bytes.get_bytes(l_addr, 15)
+        l_size_before: int = l_ins.size
+        l_original_bytes = _ida_bytes.get_bytes(l_addr, 15) # 15 == the longest possible x86 instruction
+        if l_original_bytes is None: # Without the original bytes we can't undo if the new instruction is too large
+            log_print(f"ida_bytes.get_bytes(0x{l_addr:x}, 15) failed", arg_type="ERROR")
+            return None
 
-    fixed_asm = _fix_assembly(arg_line, arg_debug=arg_debug) # IDA can't run assemble() on it's own code from it's own disassembly
-    log_print(f"addr: {l_addr:x}, arg_line: '{arg_line}', fixed: '{fixed_asm}', arg_keep_size: {arg_keep_size}", arg_debug)
+    l_fixed_asm = _fix_assembly(arg_line, arg_debug=arg_debug) # IDA can't run assemble() on it's own code from it's own disassembly
+    log_print(f"addr: {l_addr:x}, arg_line: '{arg_line}', fixed: '{l_fixed_asm}', arg_keep_size: {arg_keep_size}", arg_debug)
 
     if arg_cs is None:
         l_seg = segment(l_addr, arg_debug=arg_debug)
@@ -4210,31 +4741,31 @@ def assemble(arg_ea: EvaluateType,
             return None
         arg_cs = l_seg.sel
 
-    log_print(f"_ida_idp.assemble(0x{l_addr:x}, arg_cs={arg_cs}, arg_ip=0x{arg_ip:x}, arg_code_is_32_bit={arg_code_is_32_bit}, line={fixed_asm})", arg_debug)
-    if not _ida_idp.assemble(l_addr, arg_cs, arg_ip, arg_code_is_32_bit, fixed_asm): # _ida_idp.assemble can NOT assemble 64-bit code!
-        log_print(f"_ida_idp.assemble(0x{l_addr:x}, arg_cs = {arg_cs}, arg_ip = 0x{arg_ip:x}, arg_code_is_32_bit = {arg_code_is_32_bit}, line = '{fixed_asm}') failed!", arg_type="ERROR")
+    log_print(f"_ida_idp.assemble(0x{l_addr:x}, arg_cs={arg_cs}, arg_ip=0x{arg_ip:x}, arg_code_is_32_bit={arg_code_is_32_bit}, line={l_fixed_asm})", arg_debug)
+    if not _ida_idp.assemble(l_addr, arg_cs, arg_ip, arg_code_is_32_bit, l_fixed_asm): # _ida_idp.assemble can NOT assemble 64-bit code!
+        log_print(f"_ida_idp.assemble(0x{l_addr:x}, arg_cs = {arg_cs}, arg_ip = 0x{arg_ip:x}, arg_code_is_32_bit = {arg_code_is_32_bit}, line = '{l_fixed_asm}') failed!", arg_type="ERROR")
         return None
 
     l_ins = instruction(l_addr)
     if l_ins is None:
         log_print(f"instruction({_hex_str_if_int(l_addr)}) failed", arg_type="ERROR")
         return None
-    instr_size_after = l_ins.size
+    l_size_after = l_ins.size
 
-    log_print(f"_ida_idp.assemble() OK! instr_size_after: {instr_size_after}", arg_debug)
+    log_print(f"_ida_idp.assemble() OK! l_size_after: {l_size_after}", arg_debug)
     if arg_keep_size:
-        log_print(f"Before: {instr_size_before} -> after: {instr_size_after}", arg_debug)
-        if instr_size_after == instr_size_before:
+        log_print(f"Before: {l_size_before} -> after: {l_size_after}", arg_debug)
+        if l_size_after == l_size_before:
             log_print("Same size", arg_debug)
-        elif instr_size_after < instr_size_before:
+        elif l_size_after < l_size_before:
             log_print("Patching with NOPs", arg_debug)
-            _ida_bytes.patch_bytes(l_addr + instr_size_after, bytes(bytearray.fromhex(NOP * (instr_size_before - instr_size_after))))
+            _ida_bytes.patch_bytes(l_addr + l_size_after, NOP * (l_size_before - l_size_after))
         else:
             # ERROR! The new code is too big, restore the original code and return an error
             log_print("Code too large", arg_type="ERROR")
-            _ida_bytes.patch_bytes(l_addr, original_bytes)
+            _ida_bytes.patch_bytes(l_addr, l_original_bytes)
             return None
-    return l_addr + instr_size_after
+    return l_addr + l_size_after
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def disassemble(arg_ea: EvaluateType,
@@ -4272,7 +4803,7 @@ def disassemble(arg_ea: EvaluateType,
     if arg_show_size:
         res += f' ; size: 0x{l_ins.size:x}'
     if arg_show_bytes:
-        res += ' ; bytes: ' + " ".join(f"{b:02x}" for b in bytes(l_ins)) # type: ignore[union-attr]
+        res += ' ; bytes: ' + " ".join(f"{l_byte:02x}" for l_byte in bytes(l_ins)) # type: ignore[union-attr]
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -4287,12 +4818,12 @@ def instruction(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[_ida_
     if l_addr == _ida_idaapi.BADADDR:
         log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the IDB", arg_type="ERROR")
         return None
-    insn = _ida_ua.insn_t()
-    _ida_ua.decode_insn(insn, l_addr)
-    if insn.size == 0:
+    l_insn = _ida_ua.insn_t()
+    _ida_ua.decode_insn(l_insn, l_addr)
+    if l_insn.size == 0:
         log_print(f"Instruction is NOT valid at {_hex_str_if_int(l_addr)}", arg_type="ERROR")
         return None
-    return insn
+    return l_insn
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def instruction_before(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[_ida_ua.insn_t]:
@@ -4310,15 +4841,21 @@ def instruction_after(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional
     '''
     return instruction(arg_ea=_ida_bytes.get_item_end(address(arg_ea, arg_debug=arg_debug)), arg_debug=arg_debug) # OBS! Not address + 1: after a 1 byte instruction that is already the next instruction, and get_item_end() of that skips one instruction
 
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": False}) # The return value is not validated: idautils.XrefsTo() returns a private copy class that looks like xrefblk_t
 def xrefs_to(arg_ea: EvaluateType, arg_debug: bool = False) -> Dict[int, _ida_xref.xrefblk_t]:
     ''' Replacement for idautils.XrefsTo()
 
     OBS! I add the member "type_name" to the objects returned in the dict
+    OBS! There is only one entry per address. If the same address has many xrefs to arg_ea then you get the last one
     @param arg_ea The address to get the xrefs to
-    @return Dict[address: int] --> _ida_xref.xrefblk_t
+    @return Dict[address: int] --> _ida_xref.xrefblk_t, the key is the address the xref comes FROM. Empty if there are no xrefs or if arg_ea is not valid
     '''
-    res = {}
+    res: Dict[int, _ida_xref.xrefblk_t] = {}
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
+    if l_addr == _ida_idaapi.BADADDR:
+        log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the IDB", arg_type="ERROR")
+        return res
+
     for l_xref_to in _idautils.XrefsTo(l_addr):
         log_print(f"xref from 0x{l_xref_to.frm:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
         l_xref_to.type_name = _idautils.XrefTypeName(l_xref_to.type) # Add the type as a human readable string also. There is some black magic going on in _ida_xref.xrefblk_t.refs_from()
@@ -4329,7 +4866,10 @@ def xrefs_to(arg_ea: EvaluateType, arg_debug: bool = False) -> Dict[int, _ida_xr
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def pointer_size(arg_debug: bool = False) -> int:
-    ''' Returns the native pointer size on the system in bytes '''
+    ''' Returns the native pointer size on the system in bytes
+
+    @return The size in bytes, e.g. 8 on x64
+    '''
 
     l_type: Optional[_ida_typeinf.tinfo_t] = _parse_decl('void*', arg_debug=arg_debug)
     if l_type is None:
@@ -4342,18 +4882,33 @@ def pointer_size(arg_debug: bool = False) -> int:
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _make_generic_accessors(arg_bits: int) -> Tuple[Callable[[int], Optional[int]], Callable[[int, int], bool]]:
     ''' Creates a getter and a patcher for integers of arbitrary bit size, using the byte order of the IDB.
-    Used for non-standard pointer sizes (e.g. 20, 24 or 128 bits) '''
+    Used for non-standard pointer sizes (e.g. 20, 24 or 128 bits)
+
+    @param arg_bits The size of the integer in bits
+    @return Tuple (getter, patcher), see _read_write_int()
+    '''
 
     l_size: int = (arg_bits + 7) // 8                                           # Round up to whole bytes, e.g. 20 bits --> 3 bytes
     l_mask: int = (1 << arg_bits) - 1
     l_byteorder: Literal['little', 'big'] = 'big' if _ida_ida.inf_is_be() else 'little'
 
     def l_getter(arg_addr: int) -> Optional[int]:
+        ''' Reads an integer with arg_bits bits
+
+        @param arg_addr The address
+        @return The value as an unsigned int, None if it failed
+        '''
         l_bytes: Optional[bytes] = _ida_bytes.get_bytes(arg_addr, l_size)
         if l_bytes is None: return None
         return int.from_bytes(l_bytes, l_byteorder) & l_mask                   # Drop padding bits when arg_bits is not a multiple of 8
 
     def l_patcher(arg_addr: int, arg_value: int) -> bool:
+        ''' Writes an integer with arg_bits bits
+
+        @param arg_addr The address
+        @param arg_value The value, must be unsigned and fit in arg_bits
+        @return Always True
+        '''
         _ida_bytes.patch_bytes(arg_addr, arg_value.to_bytes(l_size, l_byteorder))
         return True
 
@@ -4364,7 +4919,12 @@ def _make_generic_accessors(arg_bits: int) -> Tuple[Callable[[int], Optional[int
 def pointer(arg_ea: EvaluateType, arg_set_value: Optional[EvaluateType] = None, arg_debug: bool = False) -> Optional[int]:
     ''' Reads a pointer from memory. If no memory is active, then read from the IDB.
     If arg_set_value is set, then write that pointer to the memory. The value does not have to be an address (e.g. 0 --> NULL). Works like WinDBG poi()
-    Standard sizes (16, 32, 64 bits) use word(), dword() and qword(). Other sizes use generic byte access '''
+    Standard sizes (16, 32, 64 bits) use word(), dword() and qword(). Other sizes use generic byte access
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_set_value If set, then write this value first
+    @return The pointer, None if it failed
+    '''
 
     l_accessor: Optional[Callable[..., Optional[int]]] = {128: oword, 64: qword, 32: dword, 16: word}.get(input_file.bits)   # Fast path for known pointer sizes
     if l_accessor is not None: return l_accessor(arg_ea, arg_set_value, arg_debug=arg_debug)
@@ -4372,13 +4932,14 @@ def pointer(arg_ea: EvaluateType, arg_set_value: Optional[EvaluateType] = None, 
     log_print(f"Non-standard pointer size: {input_file.bits} bits, using generic byte access", arg_type="WARNING")
     l_getter, l_patcher = _make_generic_accessors(input_file.bits)
     return _read_write_int(arg_ea, arg_set_value, input_file.bits, f"{input_file.bits}-bit pointer", l_getter, l_patcher, arg_debug=arg_debug)
-    
+
 p = poi = ptr = pointer # WinDBG, I love you and I hate you
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def clipboard_copy(arg_text: EvaluateType, arg_debug: bool = False) -> bool:
     ''' Helper function to put text into the clipboard
 
+    @param arg_text The text. Other types than str are converted to text first
     @return Returns True if we could put the text into the clipboard, False otherwise
     '''
 
@@ -4392,12 +4953,20 @@ def clipboard_copy(arg_text: EvaluateType, arg_debug: bool = False) -> bool:
         l_text = arg_text
     log_print(f"We got length 0x{len(l_text):x} --> l_text: '{l_text}'", arg_debug)
 
-    _pyperclip.copy(l_text)
+    try:
+        _pyperclip.copy(l_text)
+    except _pyperclip.PyperclipException as exc: # E.g. another program has the clipboard open, or there is no clipboard at all (Linux without xclip)
+        log_print(f"Could not copy to the clipboard: {exc}", arg_type="ERROR")
+        return False
     return True
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _idaapi_get_flags(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[int]:
-    ''' Wrapper around ida_bytes.get_flags() '''
+    ''' Wrapper around ida_bytes.get_flags()
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return The flags, see ida_bytes.is_code() and similar functions. None if arg_ea could not be resolved
+    '''
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
         log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the IDB", arg_type="ERROR")
@@ -4409,12 +4978,22 @@ def _idaapi_get_flags(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional
 def _idaapi_generate_disassembly(arg_ea: int, arg_max_lines: int, arg_as_stack: bool, arg_notag: bool) -> Tuple[int, List[str]]:
     ''' Wrapper around ida_lines.generate_disassembly()
     IDA < 9.2 uses notags, IDA >= 9.2 uses notag as argument name, 8.4 have no keyword args so I use no keyword args to make it work on all of them
+
+    @param arg_ea The address
+    @param arg_max_lines The maximum number of lines to generate
+    @param arg_as_stack Display the undefined items as 2/4/8 bytes
+    @param arg_notag True --> plain text, False --> text with color codes
+    @return Tuple (index of the most important line: int, lines: List[str])
     '''
     return _ida_lines.generate_disassembly(arg_ea, arg_max_lines, arg_as_stack, arg_notag)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def is_code(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
-    ''' Is the given EA (Effective Address) code? '''
+    ''' Is the given EA (Effective Address) code?
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return True if it's code, otherwise False (also if arg_ea could not be resolved)
+    '''
     l_flags = _idaapi_get_flags(arg_ea, arg_debug=arg_debug)
     if l_flags is None:
         log_print(f"_flags({_hex_str_if_int(arg_ea)}) returned None", arg_type="ERROR")
@@ -4423,7 +5002,11 @@ def is_code(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def is_data(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
-    ''' Is the given EA (Effective Address) data? '''
+    ''' Is the given EA (Effective Address) data?
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return True if it's data, otherwise False (also if arg_ea could not be resolved)
+    '''
     l_flags = _idaapi_get_flags(arg_ea, arg_debug=arg_debug)
     if l_flags is None:
         log_print(f"_flags({_hex_str_if_int(arg_ea)}) returned None", arg_type="ERROR")
@@ -4432,7 +5015,11 @@ def is_data(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def is_unknown(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
-    ''' Is the given EA (Effective Address) unknown bytes? '''
+    ''' Is the given EA (Effective Address) unknown bytes?
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return True if it's unknown bytes, otherwise False (also if arg_ea could not be resolved)
+    '''
     l_flags = _idaapi_get_flags(arg_ea, arg_debug=arg_debug)
     if l_flags is None:
         log_print(f"_flags({_hex_str_if_int(arg_ea)}) returned None", arg_type="ERROR")
@@ -4441,7 +5028,11 @@ def is_unknown(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def is_head(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
-    ''' Is the given EA (Effective Address) the start (head) of an instruction OR a data item? (same as ida_bytes.is_head() says) '''
+    ''' Is the given EA (Effective Address) the start (head) of an instruction OR a data item? (same as ida_bytes.is_head() says)
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return True if it's the start of an item, otherwise False (also if arg_ea could not be resolved)
+    '''
     l_flags = _idaapi_get_flags(arg_ea, arg_debug=arg_debug)
     if l_flags is None:
         log_print(f"_flags({_hex_str_if_int(arg_ea)}) returned None", arg_type="ERROR")
@@ -4450,7 +5041,12 @@ def is_head(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def make_unknown(arg_ea: EvaluateType, arg_len: int = 1, arg_debug: bool = False) -> Optional[bool]:
-    ''' Mark the bytes as unknown '''
+    ''' Mark the bytes as unknown
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_len The number of bytes
+    @return True if everything is OK, False if it failed, None if arg_ea could not be resolved
+    '''
 
     l_addr = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
@@ -4466,6 +5062,11 @@ def make_unknown(arg_ea: EvaluateType, arg_len: int = 1, arg_debug: bool = False
 def make_code(arg_ea: EvaluateType, arg_len: int = 1, arg_force: bool = False, arg_debug: bool = False) -> Optional[bool]:
     ''' Tell IDA to parse the bytes at address as code.
     Replacement for ida_auto.auto_mark_range(a, b, ida_auto.AU_CODE), idc.auto_mark_range(a, b, ida_auto.AU_CODE) and idc.auto_make_code()
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_len The number of bytes that are marked as unknown before the first instruction is created, IDA then follows the code from there
+    @param arg_force Set to True to also make code of 8 bytes that all are 0x00 or 0xFF, that is usually not code
+    @return True if arg_ea is code afterwards, False if it failed, None if arg_ea could not be resolved
     '''
 
     l_addr = address(arg_ea, arg_debug=arg_debug)
@@ -4488,6 +5089,11 @@ def make_data(arg_ea: EvaluateType, arg_item_type: str = "BYTE", arg_number_of_i
     ''' Make address into data, can be used to create arrays also. OBS! If you want create an array or other type, consider using set_type() instead.
 
     Replacement for ida_bytes.create_data()
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_item_type A type from the data carousel (e.g. "BYTE") or any type get_type() understands
+    @param arg_number_of_items If this is more than 1, then an array is created
+    @return True if arg_ea is data afterwards, False if it failed, None if one of the arguments is not valid
     '''
     l_addr = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
@@ -4529,15 +5135,21 @@ def make_data(arg_ea: EvaluateType, arg_item_type: str = "BYTE", arg_number_of_i
 
     make_unknown(l_addr, arg_len=arg_number_of_items * l_type.get_size(), arg_debug=arg_debug) # _ida_bytes.create_data() needs to have unknown bytes so we mark them as unknown before we make it data
     log_print(f"Calling _ida_bytes.create_data(0x{l_addr:x}, 0x{l_dataflag:x}, {arg_number_of_items} * {l_type.get_size()}, 0x{l_type_id:x})", arg_debug)
-    cd_res = _ida_bytes.create_data(l_addr, l_dataflag, arg_number_of_items * l_type.get_size(), l_type_id)
-    if not cd_res:
+    l_create_data_res = _ida_bytes.create_data(l_addr, l_dataflag, arg_number_of_items * l_type.get_size(), l_type_id)
+    if not l_create_data_res:
         log_print(f"ida_bytes.create_data(0x{l_addr:x}, dataflag={l_dataflag}, size=0x{arg_number_of_items:x} * 0x{l_type.get_size():x}, tid=0x{l_type_id:x}) failed", arg_type="ERROR")
         return False
     return _ida_auto.auto_wait() and is_data(l_addr, arg_debug=arg_debug) # _ida_auto.auto_wait() waits for the auto analysis to be done. It returns true if everything went smooth and false if the user clicked cancel
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def make_array(arg_ea: EvaluateType, arg_item_type: str, arg_number_of_items: int, arg_debug: bool = False) -> Optional[bool]:
-    ''' Make an array of item type with given length in number of items '''
+    ''' Make an array of item type with given length in number of items
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_item_type The type of ONE item, see make_data()
+    @param arg_number_of_items The number of items in the array
+    @return See make_data()
+    '''
     return make_data(arg_ea=arg_ea, arg_item_type=arg_item_type, arg_number_of_items=arg_number_of_items, arg_debug=arg_debug)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -4546,7 +5158,15 @@ def _idaapi_parse_binpat_str(arg_out: _ida_bytes.compiled_binpat_vec_t,
                              arg_in: str,
                              arg_radix: int,
                              arg_strlits_encoding: int = 0) -> bool:
-    ''' Wrapper around ida_bytes.parse_binpat_str() which have a bad history of return type problems '''
+    ''' Wrapper around ida_bytes.parse_binpat_str() which have a bad history of return type problems
+
+    @param arg_out The result is placed here
+    @param arg_ea The address the pattern is for, 0 is OK
+    @param arg_in The pattern as text, e.g. "E8 ? ? ? ?"
+    @param arg_radix The base of the numbers in the pattern, usually 16
+    @param arg_strlits_encoding The INDEX of the encoding for strings in the pattern, or one of ida_bytes.PBSENC_*. See _encoding_index_in_idb()
+    @return True if the pattern is OK, otherwise False
+    '''
     # TODO: IDA 9.2 say that parse_binpat_str() is deprecated: "Please use compiled_binpat_vec_t.from_pattern() instead" investigate
     l_temp = _ida_bytes.parse_binpat_str(arg_out, arg_ea, arg_in, arg_radix, arg_strlits_encoding) # IDA 9.0 documentation say this is a bool but it STILL returns None on fail and '' (empty string) on success! WTF
     # log_print(f"ida_bytes.parse_binpat_str() have a bad history of type problems... type: {type(_t)}  value: '{_t}'", arg_debug)
@@ -4576,10 +5196,42 @@ def _idaapi_get_encoding_bpu_by_name(arg_encoding_name: str) -> int:
 
     [Read more at Hex-Rays blog](https://hex-rays.com/blog/igor-tip-of-the-week-13-string-literals-and-custom-encodings)
     OBS! There is a part where they write "On Linux or macOS, run iconv -l to see the available encodings. Note: some encodings are not supported on all systems so your IDB may become system-specific."
+
+    @param arg_encoding_name The name of the encoding, e.g. "utf-16"
+    @return BPU (Bytes Per Unit): 1, 2 or 4. OBS! This is NOT an encoding index
     '''
     l_debug = False
     l_encoding: str =_normalize_encoding_name(arg_encoding_name, arg_debug=l_debug)
     return _ida_nalt.get_encoding_bpu_by_name(l_encoding)
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _encoding_index_in_idb(arg_encoding_name: str, arg_debug: bool = False) -> int:
+    ''' Internal function. Find the index of an encoding in the IDB. The encoding is never added, so the IDB is not changed.
+    Different names for the same encoding are OK, e.g. "cp1252" and "windows-1252". "utf-16" and "utf-32" mean the byte order of the IDB, e.g. "UTF-16LE"
+
+    @param arg_encoding_name The name of the encoding, e.g. "utf-16"
+    @return The index (1 is the first encoding), -1 if the encoding is not in the IDB
+    '''
+    import codecs
+
+    def _python_name(arg_name: str) -> str:
+        ''' The name Python uses for the encoding, that is the same for all aliases. Python does not know all encodings IDA has, then use the name as it is
+
+        @param arg_name Any name of the encoding
+        @return The name in lower case
+        '''
+        try:
+            return codecs.lookup(arg_name).name
+        except LookupError:
+            return arg_name.lower()
+
+    l_wanted_name: str = _python_name(arg_encoding_name)
+    if l_wanted_name in ("utf-16", "utf-32"): l_wanted_name += "-be" if _ida_ida.inf_is_be() else "-le"
+    for l_index in range(1, _ida_nalt.get_encoding_qty()):
+        l_name: str = _ida_nalt.get_encoding_name(l_index) or ""
+        log_print(f"Encoding {l_index}: {l_name}", arg_debug)
+        if _python_name(l_name) == l_wanted_name: return l_index
+    return -1
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def search_binary(arg_pattern: BufferType,
@@ -4596,7 +5248,7 @@ def search_binary(arg_pattern: BufferType,
 
     @param arg_pattern can be hex string, string, bytes, or list of bytes
     @param arg_min_ea start the search from this address, if None then we start from the first byte we can reach
-    @param arg_max_ea end search if we pass this address, if None then we end from the last byte we can reach
+    @param arg_max_ea end search if we pass this address (exclusive), if None then we end from the last byte we can reach. If it's a segment then we end at the end of that segment
     @param arg_use_idas_parser IDA has a special format that is used in the GUI and in their internal API. If you want to use that search type, set this to True
     If this flag is set, then I won't parse the input and just pass it to ida_bytes.parse_binpat_str(). See help(ida_bytes.parse_binpat_str)
     Use this flag if you like to search for byte sequences like "FF ?? ?? 13" (using wildcards)
@@ -4604,14 +5256,23 @@ def search_binary(arg_pattern: BufferType,
     @param arg_flags Default: ida_bytes.BIN_SEARCH_FORWARD See ida_bytes.BIN_SEARCH_* for different flags
     @param arg_radix The radix the numerical values in the search pattern is parsed as. Default: 0x10 (hex)
     @param arg_strlits_encoding Default: ida_bytes.PBSENC_DEF1BPU. This is used to parse the literals in the string. e.g. '"CreateFileA"'
-    Other values that can be used: ida_bytes.PBSENC_ALL (all encodings IDA know of) or if you send in a string like 'utf-16', then I translate that with ida_nalt.get_encoding_bpu_by_name('utf-16')
+    Other values that can be used: ida_bytes.PBSENC_ALL (all encodings IDA know of) or the name of an encoding in the IDB, e.g. 'utf-16'
     @param arg_max_hits After we found this many hits, we return. Set to 0 for all hits
 
     @return List[address: int]: List of ints where the search matched or [] if not found, returns None if something failed
     '''
     # TODO: This function needs more testing
     # TODO: split into smaller parts
-    l_strlits_encoding: int = _idaapi_get_encoding_bpu_by_name(arg_strlits_encoding) if isinstance(arg_strlits_encoding, str) else arg_strlits_encoding
+    if isinstance(arg_strlits_encoding, str):
+        l_strlits_encoding: int = _encoding_index_in_idb(arg_strlits_encoding, arg_debug=arg_debug)
+        if l_strlits_encoding == -1 and _idaapi_get_encoding_bpu_by_name(arg_strlits_encoding) == 1:
+            log_print(f"The encoding '{arg_strlits_encoding}' is not in the IDB, using the default 1 byte encoding: {_ida_nalt.get_encoding_name(_ida_nalt.get_default_encoding_idx(_ida_nalt.BPU_1B))}", arg_type="WARNING")
+            l_strlits_encoding = _ida_bytes.PBSENC_DEF1BPU
+        elif l_strlits_encoding == -1:
+            log_print(f"The encoding '{arg_strlits_encoding}' is not in the IDB. These are: {[_ida_nalt.get_encoding_name(l_index) for l_index in range(1, _ida_nalt.get_encoding_qty())]}", arg_type="ERROR")
+            return None
+    else:
+        l_strlits_encoding = arg_strlits_encoding
 
     l_max_hits: Optional[int] = eval_expression(arg_max_hits, arg_debug=arg_debug)
     if l_max_hits is None:
@@ -4631,30 +5292,25 @@ def search_binary(arg_pattern: BufferType,
         if not isinstance(arg_pattern, str):
             log_print(f'arg_use_idas_parser == True --> arg_pattern must be of type str. It is of type: {type(arg_pattern)}', arg_type="ERROR")
             return None
-        search_pattern: str = arg_pattern
+        l_search_pattern: str = arg_pattern
     else:
         l_parsed_hex = hex_parse(arg_pattern, arg_debug=arg_debug)
         if not l_parsed_hex:
             log_print(f'arg_pattern: "{str(arg_pattern)}" could not be parsed as bytes in any meaningful way. If you want to search for a string, make sure to put " around the string', arg_type="ERROR")
             return None
 
-        search_pattern = " ".join(l_parsed_hex)
-    log_print(f"search_pattern: '{str(search_pattern)}'", arg_debug)
+        l_search_pattern = " ".join(l_parsed_hex)
+    log_print(f"l_search_pattern: '{l_search_pattern}'", arg_debug)
     l_binpat = _ida_bytes.compiled_binpat_vec_t()
-    if not _idaapi_parse_binpat_str(l_binpat, 0, search_pattern, arg_radix, l_strlits_encoding):
-        log_print(f"ida_bytes.parse_binpat_str() failed to parse your input. You gave me {' '.join(hex_parse(arg_pattern))} which I converted to {search_pattern}", arg_type="ERROR")
+    if not _idaapi_parse_binpat_str(l_binpat, 0, l_search_pattern, arg_radix, l_strlits_encoding):
+        log_print(f"ida_bytes.parse_binpat_str() failed to parse your input. You gave me '{str(arg_pattern)}' which I converted to '{l_search_pattern}'", arg_type="ERROR")
         return None
 
     l_min_ea = input_file.min_ea if arg_min_ea is None else address(arg_min_ea, arg_debug=arg_debug)
-    if l_min_ea == _ida_idaapi.BADADDR:
-        l_min_ea = input_file.min_ea
-
-    if isinstance(arg_max_ea, _ida_segment.segment_t):
-        l_max_ea = arg_max_ea.end_ea # bin_search() end is already exclusive
-    else:
-        l_max_ea = input_file.max_ea if arg_max_ea is None else address(arg_max_ea, arg_debug=arg_debug)
-    if l_max_ea == _ida_idaapi.BADADDR:
-        l_max_ea = input_file.max_ea
+    l_max_ea = input_file.max_ea if arg_max_ea is None else _address_range_end(arg_max_ea, arg_debug=arg_debug) # bin_search() end is exclusive
+    if _ida_idaapi.BADADDR in (l_min_ea, l_max_ea): # Do NOT search the whole file instead, the hits would be from places the caller did not ask for
+        log_print(f"Could not resolve the range {_hex_str_if_int(arg_min_ea)} --> {_hex_str_if_int(arg_max_ea)}", arg_type="ERROR")
+        return None
 
     res = []
     l_search_backward: bool = _bool(arg_flags & _ida_bytes.BIN_SEARCH_BACKWARD)
@@ -4689,7 +5345,7 @@ def search_text(arg_search_for: str,
     @param arg_search_for The string that you see on the screen (that you can mark and copy)
     @param arg_search_direction_down True --> search from the given ```arg_start_ea````and to higher adresses, False --> search from the given ```arg_start_ea````and to lower adresses
     @param arg_search_is_regex True --> Handle the string as a regex, False --> The input string is a literal
-    @param arg_start_ea start the search from this address, if None then we start from the first byte we can reach in the IDB
+    @param arg_start_ea start the search from this address, if None then we start from the first address in the IDB (or from the last address if we search upwards)
     @param arg_max_hits After we found this many hits, we return. Set to 0 for all hits
 
     @return List[address: int]: List of ints where the search matched or [] if not found, returns None if something failed
@@ -4700,16 +5356,21 @@ def search_text(arg_search_for: str,
         log_print('eval_expression(arg_max_hits) failed', arg_type="ERROR")
         return None
 
-    l_min_ea = _ida_ida.inf_get_min_ea() if arg_start_ea is None else address(arg_start_ea, arg_debug=arg_debug)
-    if l_min_ea == _ida_idaapi.BADADDR:
-        l_min_ea = _ida_ida.inf_get_min_ea()
+    l_start_ea: int
+    if arg_start_ea is None:
+        l_start_ea = input_file.min_ea if arg_search_direction_down else input_file.max_ea
+    else:
+        l_start_ea = address(arg_start_ea, arg_debug=arg_debug)
+    if l_start_ea == _ida_idaapi.BADADDR: # Do NOT search the whole file instead
+        log_print(f"arg_start_ea: '{_hex_str_if_int(arg_start_ea)}' could not be located in the IDB", arg_type="ERROR")
+        return None
 
     l_search_flags = _ida_search.SEARCH_DOWN if arg_search_direction_down else _ida_search.SEARCH_UP
     l_search_flags |= _ida_search.SEARCH_NEXT
     l_search_flags |= _ida_search.SEARCH_BRK # return BADADDR if the search was cancelled
     if arg_search_is_regex:
         l_search_flags |= _ida_search.SEARCH_REGEX
-    l_start_next_search_at = l_min_ea
+    l_start_next_search_at = l_start_ea
     while True:
         l_useless_y: int = 0
         l_useless_x: int = 0
@@ -4739,12 +5400,12 @@ def plugin_load_and_run(arg_plugin_name: str, arg_optional_argument_to_plugin: i
         arg_plugin_name = _os.path.splitext(arg_plugin_name)[0]
 
     log_print(f'Loading plugin: {arg_plugin_name}', arg_debug)
-    _plugin = _ida_loader.load_plugin(arg_plugin_name)
-    if not _plugin:
+    l_plugin = _ida_loader.load_plugin(arg_plugin_name)
+    if not l_plugin:
         log_print(f"Failed to load plugin '{arg_plugin_name}'", arg_type="ERROR")
         return None
 
-    return _ida_loader.run_plugin(_plugin, arg_optional_argument_to_plugin)
+    return _ida_loader.run_plugin(l_plugin, arg_optional_argument_to_plugin)
 
 load_and_run_plugin = plugin_load_and_run
 
@@ -4754,13 +5415,17 @@ def segments() -> List[_ida_segment.segment_t]:
     @return Returns List[segment_obj: ida_segment.segment_t]
     '''
     res = []
-    for segment_index in range(_ida_segment.get_segm_qty()):
-        res.append(_ida_segment.getnseg(segment_index))
+    for l_segment_index in range(_ida_segment.get_segm_qty()):
+        res.append(_ida_segment.getnseg(l_segment_index))
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def segment(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[_ida_segment.segment_t]:
-    ''' Gets the segment the given EA (Effective Address) '''
+    ''' Gets the segment the given EA (Effective Address)
+
+    @param arg_ea Any address in the segment, the name of the segment or a segment object. See EvaluateType
+    @return The segment, None if there is no segment
+    '''
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
         log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the IDB", arg_type="ERROR")
@@ -4790,6 +5455,11 @@ def _segment_permissions(arg_segment: EvaluateType,
     the memory will not be executable. This is only IDAs view and not what the OS thinks
     This is something I'm thinking of adding but atm I am just so tired of this function...
 
+    @param arg_segment Any address in the segment, the name of the segment or a segment object. See segment()
+    @param arg_readable True/False to change the flag, None --> do not change it
+    @param arg_writable True/False to change the flag, None --> do not change it
+    @param arg_executable True/False to change the flag, None --> do not change it
+    @return The permissions after the change, see ida_segment.SEGPERM_*. -1 if it failed
     '''
     l_temp_segment: Optional[_ida_segment.segment_t] = segment(arg_segment, arg_debug=arg_debug)
     if l_temp_segment is None:
@@ -4827,6 +5497,12 @@ def xref_add_code_ref(arg_from: EvaluateType, arg_to: EvaluateType, arg_flags: i
     so we can follow the code xref both ways.
 
     arg_flags: int = ida_xref.XREF_USER | ida_xref.fl_CN. ida_xref.XREF_USER --> xref created by the user (and not IDA). ida_xref.fl_CN --> Flow: Call Near
+
+    @param arg_from The address the xref comes from, see EvaluateType
+    @param arg_to The address the xref goes to, see EvaluateType
+    @param arg_flags The type of xref, see above
+    @param arg_add_comment Set to False to not add the comment at arg_from
+    @return True if everything is OK, False if it failed, None if one of the addresses could not be resolved
     '''
 
     l_from_addr: int = address(arg_from, arg_debug=arg_debug)
@@ -4849,27 +5525,38 @@ def xref_add_code_ref(arg_from: EvaluateType, arg_to: EvaluateType, arg_flags: i
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def decompiler_calls(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[List[_ida_hexrays.cexpr_t]]:
-    ''' Returns a list of all _ida_hexrays.cexpr_t that is of type "call" '''
+    ''' Returns a list of all _ida_hexrays.cexpr_t that is of type "call"
+
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
+    @return The calls in the same order as the decompiler has them, None if the function could not be decompiled
+    '''
     res = []
     l_cfunc = decompile(arg_ea, arg_debug=arg_debug)
     if l_cfunc is None:
         log_print(f"Could not decompile '{_hex_str_if_int(arg_ea)}'", arg_type="ERROR")
         return None
-    for item in l_cfunc.treeitems:
-        log_print(f"tree item at 0x{item.ea:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
-        if item.to_specific_type.opname == 'call':
-            res.append(item.to_specific_type.cexpr)
+    for l_item in l_cfunc.treeitems:
+        log_print(f"tree item at 0x{l_item.ea:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
+        if l_item.to_specific_type.opname == 'call':
+            l_call: _ida_hexrays.cexpr_t = l_item.to_specific_type.cexpr
+            _keep_cfunc_alive(l_call, l_cfunc)
+            res.append(l_call)
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def assembler_calls(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[List[_ida_ua.insn_t]]:
-    ''' Returns a list of all _ida_ua.insn_t that is of type "call" '''
+    ''' Returns a list of all _ida_ua.insn_t that is of type "call"
+
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
+    @return The call instructions, None if there is no function at arg_ea
+    '''
     res = []
     l_func = function(arg_ea, arg_debug=arg_debug)
     if l_func is None:
         log_print(f"Could not get a function object for '{_hex_str_if_int(arg_ea)}'", arg_type="ERROR")
         return None
     for l_address in l_func.code_items():
+        log_print(f"Instruction at 0x{l_address:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
         l_ins = instruction(l_address, arg_debug=arg_debug)
         if l_ins is not None and _ida_idp.is_call_insn(l_ins): # Since IDA 7, is_call_insn() takes an insn_t and not an address
             res.append(l_ins)
@@ -4884,11 +5571,11 @@ def file_write_patches_to_file(arg_validate_input_file: bool = True, arg_make_ba
     @return True if the patch was applied successfully, False otherwise
     '''
     import shutil as _shutil
-    if arg_validate_input_file:
-        if not _os.path.exists(input_file.filename):
-            log_print(f"File '{input_file.filename}' does not exist", arg_type="ERROR")
-            return False
+    if not _os.path.exists(input_file.filename):
+        log_print(f"File '{input_file.filename}' does not exist", arg_type="ERROR")
+        return False
 
+    if arg_validate_input_file:
         import hashlib
         with open(input_file.filename, 'rb') as l_file_validator:
             l_file_contents: bytes = l_file_validator.read()
@@ -4980,21 +5667,21 @@ def _fix_c_type(arg_c_type: str, arg_debug: bool = False) -> Optional[str]:
 
     arg_c_type += ";"
     arg_c_type = arg_c_type.replace(";;", ";")
-    _til = None
+    l_til = None
 
     # A calling convention directly followed by '(' or '@<' means that the function name is missing. "(__stdcall *)" (function pointer) and "__stdcall f(" (has a name) do not match
     l_named_c_type: str = _re.sub(r"\b(__stdcall|__cdecl|__thiscall|__fastcall|__vectorcall|__usercall|__userpurge|__golang|__pascalcall|__pascal)\s*(?=\(|@<)", r"\1 " + _G_DUMMY_FUNCTION_NAME, arg_c_type, count=1)
     if l_named_c_type != arg_c_type:
         log_print(f"Named parse test is of: '{l_named_c_type}'", arg_debug)
         _t = _ida_typeinf.tinfo_t()
-        _ida_typeinf.parse_decl(_t, _til, l_named_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
+        _ida_typeinf.parse_decl(_t, l_til, l_named_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
         if _t.is_well_defined():
             log_print(f"Named parse test OK! Returning '{l_named_c_type}'", arg_debug)
             return l_named_c_type
 
     log_print(f"1st parse test is of: '{arg_c_type}'", arg_debug)
     _t = _ida_typeinf.tinfo_t()
-    _ida_typeinf.parse_decl(_t, _til, arg_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
+    _ida_typeinf.parse_decl(_t, l_til, arg_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
     if _t.is_well_defined():
         log_print(f"1st parse test OK! Returning '{arg_c_type}'", arg_debug)
         return arg_c_type
@@ -5004,7 +5691,7 @@ def _fix_c_type(arg_c_type: str, arg_debug: bool = False) -> Optional[str]:
     if l_named_c_type != arg_c_type and _G_DUMMY_FUNCTION_NAME not in arg_c_type:
         log_print(f"Named parse test without calling convention is of: '{l_named_c_type}'", arg_debug)
         _t = _ida_typeinf.tinfo_t()
-        _ida_typeinf.parse_decl(_t, _til, l_named_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
+        _ida_typeinf.parse_decl(_t, l_til, l_named_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
         if _t.is_well_defined() and _t.is_func(): # is_func() so we don't accept something that is not a function after we added a function name
             log_print(f"Named parse test without calling convention OK! Returning '{l_named_c_type}'", arg_debug)
             return l_named_c_type
@@ -5030,7 +5717,7 @@ def _fix_c_type(arg_c_type: str, arg_debug: bool = False) -> Optional[str]:
 
     log_print(f"2nd parse test is of: '{arg_c_type}'", arg_debug)
     _t = _ida_typeinf.tinfo_t()
-    _ida_typeinf.parse_decl(_t, _til, arg_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
+    _ida_typeinf.parse_decl(_t, l_til, arg_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
     if _t.is_well_defined():
         log_print(f"2nd parse test OK! Returning '{arg_c_type}'", arg_debug)
         return arg_c_type
@@ -5048,7 +5735,7 @@ def _fix_c_type(arg_c_type: str, arg_debug: bool = False) -> Optional[str]:
 
     log_print(f"3rd parse test is of: '{arg_c_type}'", arg_debug)
     _t = _ida_typeinf.tinfo_t()
-    _ida_typeinf.parse_decl(_t, _til, arg_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
+    _ida_typeinf.parse_decl(_t, l_til, arg_c_type, _ida_typeinf.PT_SIL) # PT_SIL == SILENT, meaning no popup that there were any problems
     if _t.is_well_defined():
         return arg_c_type
 
@@ -5064,6 +5751,9 @@ def _parse_decl(arg_c_type: str, arg_debug: bool = False) -> Optional[_ida_typei
     OBS! There is a ida_srclang that can handle more advanced C types
 
     Replacement for ida_typeinf.parse_decl()
+
+    @param arg_c_type The type as C code
+    @return The type, None if it could not be parsed
     '''
 
     # TODO: in linux the word 'dword' works but returns wrong type (size 0)
@@ -5094,6 +5784,10 @@ def get_type(arg_name_or_ea: Union[EvaluateType, _ida_hexrays.lvar_t, _ida_typei
     "0x00400000" or
     "char __stdcall(int a1, int a2, int a3)" or
     a register (if the debugger is active) that points to a an address where there is a type
+
+    @param arg_name_or_ea The type, see the examples above. If this already is a type or has a type, then you get a copy of that type
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
+    @return The type, None if no type was found
     '''
     if isinstance(arg_name_or_ea, _ida_typeinf.tinfo_t):
         log_print("arg_name_or_ea is already a ida_typeinf.tinfo_t", arg_debug)
@@ -5109,9 +5803,9 @@ def get_type(arg_name_or_ea: Union[EvaluateType, _ida_hexrays.lvar_t, _ida_typei
 
     if isinstance(arg_name_or_ea, str): # Are we sending in a parsable C type?
         log_print("arg_name_or_ea is a str, trying to convert it directly to a type", arg_debug)
-        parsed_c_type = _parse_decl(arg_name_or_ea, arg_debug=arg_debug)
-        if parsed_c_type is not None:
-            return parsed_c_type
+        l_parsed_c_type = _parse_decl(arg_name_or_ea, arg_debug=arg_debug)
+        if l_parsed_c_type is not None:
+            return l_parsed_c_type
         log_print("Failed to parse it as a str", arg_debug)
 
     # Is the name we are looking for a function/label/name/register we can reach in our IDB?
@@ -5139,14 +5833,14 @@ def get_type(arg_name_or_ea: Union[EvaluateType, _ida_hexrays.lvar_t, _ida_typei
         log_print(f"arg_name_or_ea is not of any type I can parse. You sent me {type(arg_name_or_ea)}: {arg_name_or_ea}", arg_type="ERROR")
         return None
 
-    o = _ida_typeinf.get_named_type(None, arg_name_or_ea, _ida_typeinf.NTF_TYPE) # Normal type such as structs and such in the standard Type Information Library (TIL)
-    if not o:
-        o = _ida_typeinf.get_named_type(None, arg_name_or_ea, _ida_typeinf.NTF_SYMU) # function (unmangled) use NTF_SYMM if you need a mangled name
-    if not o:
+    l_named_type = _ida_typeinf.get_named_type(None, arg_name_or_ea, _ida_typeinf.NTF_TYPE) # Normal type such as structs and such in the standard Type Information Library (TIL)
+    if not l_named_type:
+        l_named_type = _ida_typeinf.get_named_type(None, arg_name_or_ea, _ida_typeinf.NTF_SYMU) # function (unmangled) use NTF_SYMM if you need a mangled name
+    if not l_named_type:
         log_print(f"ida_typeinf.get_named_type('{arg_name_or_ea}') failed with both NTF_TYPE and NTF_SYMU", arg_type="ERROR")
         return None
     res = _ida_typeinf.tinfo_t()
-    l_code, l_type_str, l_fields_str, l_cmt, l_field_cmts, l_sclass, l_value = o
+    l_code, l_type_str, l_fields_str, l_cmt, l_field_cmts, l_sclass, l_value = l_named_type
     del l_code # never used but I want to keep the local names for the future
     del l_cmt
     del l_sclass
@@ -5172,6 +5866,7 @@ def set_type(arg_original_type_name_or_ea: EvaluateType, arg_new_type: Union[str
     3. address with a type at it
     4. label with a type at it
     5. Register pointing to an address type
+    @return True if the type was set, otherwise False
 
     Replacement for ida_typeinf.apply_tinfo() and ida_typeinf.apply_cdecl() and ida_typeinf.set_symbol_type()
     '''
@@ -5227,7 +5922,14 @@ def _display_type_at_as_dict(arg_ea: EvaluateType,
                              arg_member_name: str = "",
                              arg_max_num_recursive: int = 10,
                              arg_debug: bool = False) -> Optional[Dict[int, Tuple]]:
-    ''' Like Windbgs command dt, this can show you an object pasted at a given address '''
+    ''' Like Windbgs command dt, this can show you an object pasted at a given address
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_type The type of the object, see get_type()
+    @param arg_member_name Internal, the name of the member we are looking at. Used when the function calls itself
+    @param arg_max_num_recursive How many levels of structs and pointers we should follow
+    @return Dict[address: int, (member name: str, type: str, value: str)], None if it failed
+    '''
     # TODO: This function is very brittle, test hard and maybe rewrite?
     # TODO: Am I reinventing the wheel here? Look at:
     # dos_tp = idaapi.Appcall.typedobj('IMAGE_DOS_HEADER;') # from https://github.com/allthingsida/allthingsida/blob/0bf54e148a212a59e64b72c19f6ae181cc633bcd/file-formats/pe-file/common.py#L12
@@ -5258,7 +5960,7 @@ def _display_type_at_as_dict(arg_ea: EvaluateType,
             if l_udm.is_gap():
                 log_print("l_udm is_gap(), skipping", arg_debug)
                 continue
-            log_print(f"l_udm: name: {l_udm.name}, tinfo: {l_udm.type}, offset in bytes: 0x{l_udm.offset//8:x}, size: 0x{l_udm.size//8}", arg_debug) # OBS! Offset is in bits
+            log_print(f"l_udm: name: {l_udm.name}, tinfo: {l_udm.type}, offset in bytes: 0x{l_udm.offset//8:x}, size in bytes: 0x{l_udm.size//8:x}", arg_debug) # OBS! Offset is in bits
 
             l_temp = _display_type_at_as_dict(l_addr + l_udm.offset//8, arg_type=l_udm.type, arg_member_name=f"{arg_member_name}<{l_type}>.{l_udm.name}", arg_max_num_recursive=arg_max_num_recursive-1, arg_debug=arg_debug)
             if l_temp is None:
@@ -5284,7 +5986,7 @@ def _display_type_at_as_dict(arg_ea: EvaluateType,
             if l_member_name:
                 l_member_name += f"[{i}]"
 
-            l_temp = _display_type_at_as_dict(l_addr + i * l_array_details.elem_type.size, arg_type=l_array_details.elem_type, arg_member_name=l_member_name, arg_max_num_recursive=arg_max_num_recursive-1, arg_debug=arg_debug)
+            l_temp = _display_type_at_as_dict(l_addr + i * l_array_details.elem_type.get_size(), arg_type=l_array_details.elem_type, arg_member_name=l_member_name, arg_max_num_recursive=arg_max_num_recursive-1, arg_debug=arg_debug)
             if l_temp is None:
                 return res
             for k, v in l_temp.items():
@@ -5317,7 +6019,13 @@ def display_type_at(arg_ea: EvaluateType,
                     arg_type: Union[EvaluateType, _ida_hexrays.lvar_t, _ida_typeinf.tinfo_t],
                     arg_max_num_recursive: int = 10,
                     arg_debug: bool = False) -> str:
-    ''' Display the data as nice to look at. If you want to parse it, use _display_type_at_as_dict() '''
+    ''' Display the data as nice to look at. If you want to parse it, use _display_type_at_as_dict()
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @param arg_type The type of the object, see get_type()
+    @param arg_max_num_recursive How many levels of structs and pointers we should follow
+    @return The data as JSON text
+    '''
     return _json.dumps(_display_type_at_as_dict(arg_ea=arg_ea, arg_type=arg_type, arg_member_name="", arg_max_num_recursive=arg_max_num_recursive, arg_debug=arg_debug), ensure_ascii=False,  indent=4, default=str)
 
 dt = display_type_at # Windbg <3
@@ -5344,10 +6052,10 @@ def debugger_is_active() -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def process_is_suspended() -> Optional[bool]:
-    ''' Returns True if the debugger is active and the process is suspended.
-        Returns False if the debugger is active but the process is not suspended.
-        Returns None if debugger is not active
-       '''
+    ''' Is the debugged process suspended (stopped)? Then you can read registers, use appcall() and so on
+
+    @return True if the debugger is active and the process is suspended. False if the debugger is active but the process is not suspended. None if the debugger is not active
+    '''
     if not debugger_is_active():
         log_print("You must have an active debugging session to use this function", arg_type="ERROR")
         return None
@@ -5357,6 +6065,8 @@ def process_is_suspended() -> Optional[bool]:
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _step_synchronous(arg_num_step_to_take: int = 1, arg_step_into: bool = True, arg_seconds_max_wait: int = 60, arg_debug: bool = False) -> Optional[int]:
     ''' The normal ida_dbg.step_into() / ida_dbg.step_over() is asynchronous which can make it a little tricky to use.
+    @param arg_num_step_to_take How many instructions to step
+    @param arg_step_into True --> step into calls, False --> step over calls
     @param arg_seconds_max_wait: number of seconds to wait, -1 --> infinity
 
     @return: event_id_t (if > 0) or dbg_event_code_t (if <= 0) of the LAST step
@@ -5386,6 +6096,7 @@ def _step_synchronous(arg_num_step_to_take: int = 1, arg_step_into: bool = True,
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_step_into_synchronous(arg_num_step_to_take: int = 1, arg_seconds_max_wait: int = 60, arg_debug: bool = False) -> Optional[int]:
     ''' The normal ida_dbg.step_into() is asynchronous which can make it a little tricky to use
+    @param arg_num_step_to_take How many instructions to step
     @param arg_seconds_max_wait: number of seconds to wait, -1 --> infinity
 
     @return: event_id_t (if > 0) or dbg_event_code_t (if <= 0) of the LAST step
@@ -5400,6 +6111,7 @@ def debugger_step_into_synchronous(arg_num_step_to_take: int = 1, arg_seconds_ma
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_step_over_synchronous(arg_num_step_to_take: int = 1, arg_seconds_max_wait: int = 60, arg_debug: bool = False) -> Optional[int]:
     ''' The normal ida_dbg.step_over() is asynchronous which can make it a little tricky to use
+    @param arg_num_step_to_take How many instructions to step
     @param arg_seconds_max_wait: number of seconds to wait, -1 --> infinity
 
     @return: event_id_t (if > 0) or dbg_event_code_t (if <= 0) of the LAST step
@@ -5465,7 +6177,11 @@ def debugger_breakpoint_add(arg_ea: EvaluateType,
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_breakpoint_disable(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[bool]:
-    ''' Disable a breakpoint '''
+    ''' Disable a breakpoint
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return True if everything is OK, False if it failed (e.g. there is no breakpoint), None if arg_ea could not be resolved
+    '''
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
         log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the process", arg_type="ERROR")
@@ -5475,7 +6191,11 @@ def debugger_breakpoint_disable(arg_ea: EvaluateType, arg_debug: bool = False) -
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_breakpoint_enable(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[bool]:
-    ''' Enable a breakpoint '''
+    ''' Enable a breakpoint
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return True if everything is OK, False if it failed (e.g. there is no breakpoint), None if arg_ea could not be resolved
+    '''
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
         log_print(f"arg_ea: '{_hex_str_if_int(arg_ea)}' could not be located in the process", arg_type="ERROR")
@@ -5485,7 +6205,11 @@ def debugger_breakpoint_enable(arg_ea: EvaluateType, arg_debug: bool = False) ->
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_breakpoint_delete(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[bool]:
-    ''' Delete a breakpoint '''
+    ''' Delete a breakpoint
+
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
+    @return True if everything is OK, False if it failed (e.g. there is no breakpoint), None if arg_ea could not be resolved
+    '''
 
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
     if l_addr == _ida_idaapi.BADADDR:
@@ -5497,7 +6221,9 @@ def debugger_breakpoint_delete(arg_ea: EvaluateType, arg_debug: bool = False) ->
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_breakpoint(arg_ea: EvaluateType, arg_create_if_needed: bool = False, arg_debug: bool = False) -> Optional[_ida_dbg.bpt_t]:
     ''' Get the breakpoint at the given address. If there is no breakpoint there, returns None
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
     @param arg_create_if_needed if there is no breakpoint, then create one at that address if this argument is set
+    @return The breakpoint, None if there is no breakpoint
     '''
 
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
@@ -5522,12 +6248,18 @@ def debugger_breakpoint_update(arg_breakpoint: _ida_dbg.bpt_t) -> bool:
     ''' Update (change) a breakpoint that already exists.
     OBS! You can NOT change the address (ea) of the breakpoint with this function!
     ida_dbg.update_bpt have a long docstring with potential problems, please read that.
+
+    @param arg_breakpoint The breakpoint from debugger_breakpoint(), with your changes
+    @return True if everything is OK, False otherwise
     '''
     return _ida_dbg.update_bpt(arg_breakpoint)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_breakpoints() -> List[_ida_dbg.bpt_t]:
-    ''' Get all breakpoints '''
+    ''' Get all breakpoints
+
+    @return List of the breakpoints
+    '''
     res = []
     for i in range(_ida_dbg.get_bpt_qty()):
         l_t_breakpoint = _ida_dbg.bpt_t()
@@ -5539,7 +6271,9 @@ def debugger_breakpoints() -> List[_ida_dbg.bpt_t]:
 def debugger_select(arg_debugger: str = "win32", arg_use_remote: bool = False, arg_options: int = _ida_dbg.DOPT_TEMP_HWBPT | _ida_dbg.DOPT_FAST_STEP) -> bool:
     ''' Select what debugger you want to use and what options
     @param arg_debugger What debugger, very strange way IDA picks debugger. Check <https://youtu.be/vS_xjnKW21I?t=80> for an explanation
+    @param arg_use_remote Set to True if the debugger runs on another computer
     @param arg_options flags from ida_dbg.DOPT_*. Default is: ida_dbg.DOPT_TEMP_HWBPT --> Use hardware breakpoints for stepping and ida_dbg.DOPT_FAST_STEP --> Do NOT refresh memory on each step
+    @return True if the debugger was loaded, otherwise False
 
     See also: ida_dbg.set_remote_debugger()
     [AllThingsIDA on YouTube](https://www.youtube.com/watch?v=vS_xjnKW21I)
@@ -5559,6 +6293,11 @@ def debugger_select(arg_debugger: str = "win32", arg_use_remote: bool = False, a
 def debugger_process_start(arg_path: str = "", arg_args: str = "", arg_start_dir: str = "") -> int:
     ''' Passthru ida_dbg.start_process()
     Read more: [ida_dbg.start_process()](https://python.docs.hex-rays.com/ida_dbg/index.html#ida_dbg.start_process)
+
+    @param arg_path The program to start, empty string --> use the path in the process options. See debugger_process_options()
+    @param arg_args The arguments to the program, empty string --> use the process options
+    @param arg_start_dir The directory the program starts in, empty string --> use the process options
+    @return 1 if the process was started, 0 if the user cancelled, a negative number if it failed
     '''
     return _ida_dbg.start_process(arg_path, arg_args, arg_start_dir)
 
@@ -5581,6 +6320,7 @@ def debugger_process_id() -> int:
 def debugger_run_to_synchronous(arg_ea: EvaluateType, arg_seconds_max_wait: int = -1, arg_debug: bool = False) -> bool:
     ''' Replacement for ida_dbg.run_to()
 
+    @param arg_ea An address, name, label, register or expression, see EvaluateType
     @param arg_seconds_max_wait how many seconds to wait until timeout, -1 --> infinity
     @return True if everything went OK, False if something failed
     '''
@@ -5609,6 +6349,7 @@ def debugger_run_to_synchronous(arg_ea: EvaluateType, arg_seconds_max_wait: int 
 def debugger_process_list(arg_name_filter_regex: str = ".*", arg_debug: bool = False) -> List[_ida_idd.process_info_t]:
     ''' List all process that are running
     @param arg_name_filter_regex Only processes which name fully match this regex
+    @return List of the processes, empty if it failed
     '''
     res = []
     l_processes = _ida_idd.procinfo_vec_t()
@@ -5629,12 +6370,18 @@ def debugger_process_list(arg_name_filter_regex: str = ".*", arg_debug: bool = F
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_suspend() -> bool:
-    ''' Passthru for ida_dbg.suspend_process() '''
+    ''' Passthru for ida_dbg.suspend_process()
+
+    @return True if the request was sent to the debugger, otherwise False
+    '''
     return _ida_dbg.suspend_process()
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_resume() -> bool:
-    ''' Passthru for ida_dbg.continue_process() '''
+    ''' Passthru for ida_dbg.continue_process()
+
+    @return True if the request was sent to the debugger, otherwise False
+    '''
     return _ida_dbg.continue_process()
 
 debugger_process_continue = debugger_resume
@@ -5643,38 +6390,50 @@ debugger_process_continue = debugger_resume
 def debugger_command(arg_command: str) -> Tuple[bool, str]:
     ''' Passthru for ida_dbg.send_dbg_command()
     Used to send raw commands to the debugger backend. Works best with WinDbg, GDB and Bochs
+
+    @param arg_command The command, what you can write depends on the debugger
+    @return Tuple (OK: bool, output from the debugger: str)
     '''
     return _ida_dbg.send_dbg_command(arg_command)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_detach() -> bool:
-    ''' Passthru for ida_dbg.detach_process() '''
+    ''' Passthru for ida_dbg.detach_process()
+
+    @return True if the request was sent to the debugger, otherwise False
+    '''
     return _ida_dbg.detach_process()
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_exit() -> bool:
-    ''' Passthru for ida_dbg.exit_process() '''
+    ''' Passthru for ida_dbg.exit_process()
+
+    @return True if the request was sent to the debugger, otherwise False
+    '''
     return _ida_dbg.exit_process()
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def debugger_process_options(arg_debug: bool = False) -> Dict[str, str]:
-    ''' Get the options which the process is started '''
-    (file_on_disk, program_arguments, directory, remote_server_ip, remote_server_password, remote_server_port) = _ida_dbg.get_process_options()
-    res = {'file_on_disk': file_on_disk,
-           'program_arguments' : program_arguments,
-           'directory': directory,
-           'remote_server_ip': remote_server_ip,
-           'remote_server_password': remote_server_password,
-           'remote_server_port': str(remote_server_port)}
-    log_print(f"res: {res}", arg_debug)
+    ''' Get the options the debugged process is started with (Debugger -> Process options)
+
+    OBS! The password to the remote debugger server is returned in clear text, so do not print or save the whole dict. It is not written to the log
+
+    @return A dict with the keys: file_on_disk, program_arguments, directory, remote_server_ip, remote_server_password, remote_server_port
+    '''
+    l_names: Tuple[str, ...] = ('file_on_disk', 'program_arguments', 'directory', 'remote_server_ip', 'remote_server_password', 'remote_server_port')
+    res: Dict[str, str] = {l_name: str(l_value) for l_name, l_value in zip(l_names, _ida_dbg.get_process_options())}
+    l_res_without_password: Dict[str, str] = {**res, 'remote_server_password': "<<< not logged >>>" if res['remote_server_password'] else ""}
+    log_print(f"res: {l_res_without_password}", arg_debug)
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-def _add_property_to_registers_object(arg_reg_name: str, arg_debug: bool = False):
+def _add_property_to_registers_object(arg_reg_name: str, arg_debug: bool = False) -> None:
     ''' Internal function. This has to be its own function because of how Python closures work ("late binding"):
     a lambda created directly in the loop in _populate_register_dict() looks up the loop variable when it is CALLED, not when it is created,
     so every register property would use the LAST register name of the loop. Calling this function gives each lambda its own arg_reg_name.
     (The same can be done inline with a default argument: lambda self, arg_reg_name=arg_reg_name: ...)
+
+    @param arg_reg_name The name of the register, e.g. "rax"
     '''
     arg_reg_name = arg_reg_name.replace('$', '').lower() # MIPS
     setattr(_registers_object, arg_reg_name, property(fget=lambda self: registers._as_dict[arg_reg_name], fset=lambda self, value: _register(arg_reg_name, arg_set_value=value, arg_debug=arg_debug))) # type: ignore[arg-type] # To be honest, I don't understand what mypy is complaining about
@@ -5687,8 +6446,11 @@ class _registers_object():
     _as_dict: Dict[str, _ida_idp.reg_info_t] = {}
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-    def __init__(self, arg_reg_sizes: Optional[List[int]] = None, arg_debug: bool = False):
-        ''' Find all registers in the current processor module. See _populate_register_dict() for arg_reg_sizes '''
+    def __init__(self, arg_reg_sizes: Optional[List[int]] = None, arg_debug: bool = False) -> None:
+        ''' Find all registers in the current processor module. See _populate_register_dict() for arg_reg_sizes
+
+        @param arg_reg_sizes The register sizes (in bytes) to look for, None --> all sizes
+        '''
         self._populate_register_dict(arg_reg_sizes=arg_reg_sizes, arg_debug=arg_debug)
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -5700,6 +6462,9 @@ class _registers_object():
         'rax' in community_base.registers._as_dict
 
         Replacement for idautils.GetRegisterList() and _ida_idp.ph_get_regnames() which do NOT return a complete list. RAX is missing among many.
+
+        @param arg_reg_sizes The register sizes (in bytes) to look for, None --> all sizes
+        @return Dict[register name: str, register info: ida_idp.reg_info_t]
         '''
         self._as_dict = {}
         if arg_reg_sizes is None:
@@ -5722,13 +6487,19 @@ class _registers_object():
         return self._as_dict
 
     def __str__(self) -> str:
-        ''' All register names, sorted and comma separated '''
-        l_regs = [reg for reg in self._as_dict]
+        ''' All register names, sorted and comma separated
+
+        @return The names
+        '''
+        l_regs = [l_reg for l_reg in self._as_dict]
         l_regs.sort()
         return ", ".join(l_regs)
 
     def __repr__(self) -> str:
-        ''' The type and all register names '''
+        ''' The type and all register names
+
+        @return The text
+        '''
         return f"{type(self)} with the following registers:\n{str(self)}"
 
 registers = _registers_object() # Recreated in the "_new_file_opened_notification_callback" function
@@ -5736,7 +6507,12 @@ registers = _registers_object() # Recreated in the "_new_file_opened_notificatio
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _register(arg_register: Union[str, _ida_idp.reg_info_t], arg_set_value: Optional[EvaluateType] = None, arg_debug: bool = False) -> Optional[int]:
     ''' Internal function. The public interface is the community_base.registers.<register_name>
-    Get or set the value in a register in a running process '''
+    Get or set the value in a register in a running process
+
+    @param arg_register The name of the register or the register info
+    @param arg_set_value The new value (see EvaluateType), None --> only read the register
+    @return The value of the register (after the change), None if it failed
+    '''
 
     if not process_is_suspended():
         log_print("The process must be suspended to be able to read/write the register. Use debugger_suspend() and to resume the process: use debugger_resume()", arg_type="ERROR")
@@ -5754,11 +6530,14 @@ def _register(arg_register: Union[str, _ida_idp.reg_info_t], arg_set_value: Opti
         log_print(f"Set value: {arg_set_value} will be checked by eval_expression()", arg_debug)
         l_expr_res: Optional[int] = eval_expression(arg_set_value, arg_debug=arg_debug)     # OBS! eval_expression() understands register names so _register('rax', 'rbx') has the effect: rax = rbx
         if isinstance(l_expr_res, int):
-            _ida_dbg.set_reg_val(arg_register, l_expr_res)
+            l_set_res = _ida_dbg.set_reg_val(arg_register, l_expr_res)
+            if l_set_res is not None and not l_set_res:
+                log_print(f"ida_dbg.set_reg_val('{arg_register}', {_hex_str_if_int(l_expr_res)}) failed", arg_type="ERROR")
+                return None
         else:
             log_print(f"eval_expression('{arg_set_value}') returned None", arg_type="ERROR")
             return None
-    res = None
+    res: Optional[int] = None
     try:
         res = _ida_dbg.get_reg_val(arg_register)
         if isinstance(res, bytes):
@@ -5766,8 +6545,7 @@ def _register(arg_register: Union[str, _ida_idp.reg_info_t], arg_set_value: Opti
             res = int.from_bytes(res, 'little')
 
     except Exception as exc:
-        log_print(f"res = ida_dbg.get_reg_val('{arg_register}') threw an exception:'", arg_type="ERROR")
-        log_print(str(exc), arg_type="ERROR")
+        log_print(f"ida_dbg.get_reg_val('{arg_register}') failed: {exc}", arg_type="ERROR")
         return None
     return res
 
@@ -5782,8 +6560,10 @@ def appcall(arg_function_name: EvaluateType,
     <https://docs.hex-rays.com/user-guide/debugger/debugger-tutorials/appcall_primer>
     AllThingsIDA: <https://www.youtube.com/watch?v=GZUHXkV0vdM>
 
+    @param arg_function_name The function to call, see EvaluateType
     @param arg_prototype can be either: c type string, ida_typeinf.tinfo_t, address/name/label/register which can be resolved to an address and then the type is read from that location
     @param arg_set_type_in_IDB: Set the type at the function start in the IDB also
+    @return An object you can call as a normal Python function, None if it failed
 
     If you are debugging and have a function you want to call:
     decrypt_function = appcall('this_is_the_decrypt_function')
@@ -5825,12 +6605,18 @@ def allocate_memory_in_target(arg_size: EvaluateType, arg_executable: bool = Fal
 
     OBS! There are many moving parts in this function and it needs more testing, please report any problems/bugs if you find any!
 
+    @param arg_size The number of bytes to allocate, must be at least 1
+    @param arg_executable If True, then the memory is readable, writable and executable, e.g. for shellcode. Only works on Windows, it is ignored on Linux
+    @return The address of the new memory, None if it failed
     '''
     # TODO: Needs to be tested more
     # TODO: Split into different functions depending on OS?
     l_temp_size = eval_expression(arg_size, arg_debug=arg_debug)
     if l_temp_size is None:
         log_print(f"eval_expression({_hex_str_if_int(arg_size)}) failed", arg_type="ERROR")
+        return None
+    if l_temp_size < 1:
+        log_print(f"arg_size must be at least 1, got {l_temp_size}", arg_type="ERROR")
         return None
     l_size: int = l_temp_size
     if _ida_name.get_name_ea(_ida_idaapi.BADADDR, '__libc_malloc') != _ida_idaapi.BADADDR:  # Linux
@@ -5845,7 +6631,7 @@ def allocate_memory_in_target(arg_size: EvaluateType, arg_executable: bool = Fal
         MEM_COMMIT = 0x1000
         PAGE_READWRITE = 0x04
         PAGE_EXECUTE_READWRITE = 0x40
-        # TODO: The next line fails in IDA 9.5 since they change the default type parser from legacy --> clang. Clang does NOT like: 'PVOID __stdcall(PVOID lpAddress, SIZE_T dwSize, __int32 flAllocationType, __int32 flProtect)'
+        # OBS! The prototype must have a function name (here: VirtualAlloc), the clang parser (default since IDA 9.5) does not like nameless prototypes. See _fix_c_type()
         l_kernelbase_VirtualAlloc = appcall('kernelbase_VirtualAlloc', 'PVOID __stdcall VirtualAlloc(PVOID lpAddress, SIZE_T dwSize, __int32 flAllocationType, __int32 flProtect)', arg_debug=arg_debug)
         if l_kernelbase_VirtualAlloc is None:
             log_print('Failed to find kernelbase_VirtualAlloc', arg_type="ERROR")
@@ -5941,7 +6727,12 @@ def allocate_memory_in_target(arg_size: EvaluateType, arg_executable: bool = Fal
 
     debugger_refresh_memory_WARNING_VERY_EXPENSIVE()
     _idaapi_request_refresh()
-    return eval_expression(res)
+    l_address: Optional[int] = eval_expression(res)
+    l_max_address: int = (1 << input_file.bits) - 1
+    if not l_address or (l_address & l_max_address) > l_max_address - 0x1000: # malloc() and VirtualAlloc() return NULL when they fail, the mmap syscall returns -errno (-4095..-1)
+        log_print(f"Could not allocate 0x{l_size:x} bytes in the target process, got {_hex_str_if_int(l_address)}", arg_type="ERROR")
+        return None
+    return l_address
 
 malloc = allocate_memory_in_target
 
@@ -5950,6 +6741,9 @@ def modules(arg_name_filter_regex: str = ".*",  arg_debug: bool = False) -> Opti
     ''' Return all loaded modules. This information is only available with a live running process.
         OBS! Modules here means loaded DLLs in the target process
         Replacement of idautils.Modules()
+
+        @param arg_name_filter_regex Only modules where this regex matches the full name
+        @return List of the modules, None if there is no active debugger
     '''
     if not debugger_is_active():
         log_print("You must have an active debugging session to use this function", arg_type="ERROR")
@@ -5981,7 +6775,11 @@ def modules(arg_name_filter_regex: str = ".*",  arg_debug: bool = False) -> Opti
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def module(arg_module_name_or_address: Optional[EvaluateType] = None, arg_debug: bool = False) -> Optional[_ida_idd.modinfo_t]:
     ''' Find a module based on the name or an address
-    OBS! Module in this context refers to a DLL loaded in the target process while it is running '''
+    OBS! Module in this context refers to a DLL loaded in the target process while it is running
+
+    @param arg_module_name_or_address Any address in the module or a part of the module name. None --> the module where the cursor is
+    @return The module, None if it could not be found
+    '''
 
     # TODO: https://youtu.be/rgyTaXkPzfM?t=440 maybe look into _ida_name.get_debug_names()?
     if arg_module_name_or_address is None:
@@ -6012,6 +6810,8 @@ def module(arg_module_name_or_address: Optional[EvaluateType] = None, arg_debug:
 def load_file_into_memory(arg_file_path: str, arg_executable: bool = True, arg_debug: bool = False) -> Optional[int]:
     ''' Take a file on disk (usually shellcode) and allocates that much memory and write the file content to that memory location.
     Requires an active debugging session
+    @param arg_file_path The path to the file on disk
+    @param arg_executable Set to False if the memory should not be executable, see allocate_memory_in_target()
     @return Returns the address the data (shellcode) was written to
     '''
     if not _os.path.exists(arg_file_path):
@@ -6030,7 +6830,10 @@ def load_file_into_memory(arg_file_path: str, arg_executable: bool = True, arg_d
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def win_PEB(arg_debug: bool = False) -> Optional[int]:
-    ''' Gets the address to the PEB (Process Environment Block). Needs a running debugging session and it needs to be Local Windows Debugger. '''
+    ''' Gets the address to the PEB (Process Environment Block). Needs a running debugging session and it needs to be Local Windows Debugger.
+
+    @return The address, None if it could not be found
+    '''
     if not debugger_is_active():
         log_print("This function can only be called in an active debugging session", arg_type="ERROR")
         return None
@@ -6051,18 +6854,21 @@ def win_PEB(arg_debug: bool = False) -> Optional[int]:
         return l_PEB.start_ea
     else:
         l_thread_id: int = _ida_dbg.get_current_thread()
-        teb_segm_name: str = f"TIB[{l_thread_id:08X}]"
-        log_print(f"Segment with TEB/TIB information: '{teb_segm_name}'", arg_debug)
-        l_TEB: Optional[_ida_segment.segment_t] = _ida_segment.get_segm_by_name(teb_segm_name)
+        l_teb_segm_name: str = f"TIB[{l_thread_id:08X}]"
+        log_print(f"Segment with TEB/TIB information: '{l_teb_segm_name}'", arg_debug)
+        l_TEB: Optional[_ida_segment.segment_t] = _ida_segment.get_segm_by_name(l_teb_segm_name)
 
         if not l_TEB:
-            log_print(f"Could not find any segment with the name: '{teb_segm_name}'", arg_type="ERROR")
+            log_print(f"Could not find any segment with the name: '{l_teb_segm_name}'", arg_type="ERROR")
             return None
         return l_TEB.start_ea if input_file.bits == 64 else l_TEB.start_ea + 0x1000
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def win_GetCommandLineW(arg_debug: bool = False) -> Optional[str]:
-    ''' The command line the program was started with via AppCall '''
+    ''' The command line the program was started with via AppCall
+
+    @return The command line, None if it failed
+    '''
     l_GetCommandLineW = appcall('kernel32_GetCommandLineW', "LPWSTR GetCommandLineW();", arg_debug=arg_debug)
     if not l_GetCommandLineW:
         log_print("Failed to find kernel32_GetCommandLineW", arg_type="ERROR")
@@ -6072,7 +6878,10 @@ def win_GetCommandLineW(arg_debug: bool = False) -> Optional[str]:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def win_GetLastError(arg_debug: bool = False) -> Optional[int]:
-    ''' Calls GetLastError() via AppCall '''
+    ''' Calls GetLastError() via AppCall
+
+    @return The error code, None if it failed
+    '''
     l_GetLastError = appcall('kernel32_GetLastError', "DWORD GetLastError();", arg_debug=arg_debug)
     if l_GetLastError is None:
         log_print("appcall('kernel32_GetLastError') failed", arg_type="ERROR")
@@ -6083,6 +6892,9 @@ def win_GetLastError(arg_debug: bool = False) -> Optional[int]:
 def _win_error_text(arg_last_error: Optional[int]) -> str:
     ''' Internal function. Makes a readable string of an error code from GetLastError() of the DEBUGGED process.
     OBS! Never pass None to ctypes.WinError(), then it reads the last error of IDA's own process.
+
+    @param arg_last_error The error code, None if GetLastError() failed
+    @return The error code and the description from Windows
     '''
     if arg_last_error is None:
         return "error code: <<< unknown, GetLastError() failed >>>"
@@ -6091,7 +6903,11 @@ def _win_error_text(arg_last_error: Optional[int]) -> str:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def win_LoadLibraryA(arg_dll: str, arg_debug: bool = False) -> Optional[int]:
-    ''' Load a DLL into the running process via AppCall '''
+    ''' Load a DLL into the running process via AppCall
+
+    @param arg_dll The name of or the path to the DLL. OBS! The code in DllMain() is executed in the debugged process
+    @return The address (HMODULE) of the DLL, None if it failed
+    '''
     l_load_library = appcall('kernel32_LoadLibraryA', "HMODULE LoadLibraryA(LPCSTR lpLibFileName);", arg_debug=arg_debug)
     if not l_load_library:
         log_print("Failed to find kernel32_LoadLibraryA", arg_type="ERROR")
@@ -6136,7 +6952,11 @@ def win_GetProcAddress(arg_hmodule: EvaluateType, arg_function_name: str, arg_de
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def win_FreeLibrary(arg_hmodule: EvaluateType, arg_debug: bool = False) -> bool:
-    ''' Free a DLL in the running process via AppCall '''
+    ''' Free a DLL in the running process via AppCall
+
+    @param arg_hmodule The address of the DLL (HMODULE), see win_LoadLibraryA()
+    @return True if everything is OK, False otherwise
+    '''
     l_free_library = appcall('kernel32_FreeLibrary', "BOOL FreeLibraryA(HMODULE hLibModule)", arg_debug=arg_debug)
     if not l_free_library:
         log_print("Failed to find kernel32_FreeLibrary", arg_type="ERROR")
@@ -6155,7 +6975,10 @@ def win_FreeLibrary(arg_hmodule: EvaluateType, arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def win_GetProcessHeap(arg_debug: bool = False) -> Optional[int]:
-    ''' Gets the default heap for this process via AppCall '''
+    ''' Gets the default heap for this process via AppCall
+
+    @return The handle (address) to the heap, None if it failed
+    '''
     l_GetProcessHeap = appcall('kernel32_GetProcessHeap', "HANDLE GetProcessHeap()", arg_debug=arg_debug)
     if not l_GetProcessHeap:
         log_print("Failed to find kernel32_GetProcessHeap", arg_type="ERROR")
@@ -6169,6 +6992,8 @@ def win_GetProcessHeap_emulated(arg_debug: bool = False) -> Optional[int]:
     ''' Gets the default heap for this process by reading from the PEB
 
     Emulates kernelbase_GetProcessHeap()
+
+    @return The handle (address) to the heap, None if it failed
     '''
     l_default_heap_offset = 0x30 if input_file.bits == 64 else 0x18
     l_PEB: Optional[int] = win_PEB(arg_debug=arg_debug)
@@ -6178,7 +7003,10 @@ def win_GetProcessHeap_emulated(arg_debug: bool = False) -> Optional[int]:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def win_GetCurrentProcessId(arg_debug: bool = False) -> Optional[int]:
-    ''' Gets the process ID of the currently debugged process via AppCall '''
+    ''' Gets the process ID of the currently debugged process via AppCall
+
+    @return The process ID, None if it failed
+    '''
     l_GetCurrentProcessId = appcall('kernel32_GetCurrentProcessId', "DWORD GetCurrentProcessId()", arg_debug=arg_debug)
     if not l_GetCurrentProcessId:
         log_print("Failed to find kernel32_GetCurrentProcessId", arg_type="ERROR")
@@ -6192,7 +7020,11 @@ def win_GetCurrentProcessId(arg_debug: bool = False) -> Optional[int]:
 if _G_QT_IS_AVAILABLE:
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def _is_TWidget_TWidget_ptr_or_QtWidget(arg_widget: Any) -> str:
-        ''' Detects what kind of Widget you send in and returns that as a str '''
+        ''' Detects what kind of Widget you send in and returns that as a str
+
+        @param arg_widget Any object
+        @return "TWidget", "IDA_TWidget_ptr", "QtWidget" or "<<< unknown Widget Type >>>"
+        '''
         # TODO: Test this with PySide and add a real test case for future
         if isinstance(arg_widget, TWidget):
             return "TWidget"
@@ -6251,6 +7083,8 @@ if _G_QT_IS_AVAILABLE:
             [Official example](https://github.com/HexRaysSA/IDAPython/blob/d12e31eae9d678f647013527596a715dd378f989/examples/ui/pyqt/inject_command.py#L76)
 
             Convert from QtWidget --> TWidget* use: TWidget(my_QtWidget).as_TWidget_ptr()
+
+            @return The Qt widget, None if this TWidget is not valid
             '''
             if self._m_IDAs_TWidget_ptr is None:
                 log_print("_m_TWidget is not a valid TWidget", arg_type="ERROR")
@@ -6259,7 +7093,10 @@ if _G_QT_IS_AVAILABLE:
 
         @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
         def as_TWidget_ptr(self) -> Optional[Any]:
-            ''' For the IDA APIs that takes a TWidget* (e.g. ida_kernwin.attach_action_to_popup()) you can use this to get the correct type '''
+            ''' For the IDA APIs that takes a TWidget* (e.g. ida_kernwin.attach_action_to_popup()) you can use this to get the correct type
+
+            @return The TWidget*, None if this TWidget is not valid
+            '''
             if self._m_IDAs_TWidget_ptr is None:
                 log_print("_m_TWidget is not a valid TWidget", arg_type="ERROR")
                 return None
@@ -6267,14 +7104,20 @@ if _G_QT_IS_AVAILABLE:
 
         @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
         def activate(self, arg_take_focus: bool = True) -> None:
-            ''' Activate this TWdidget. Same as focus() '''
+            ''' Activate this TWdidget. Same as focus()
+
+            @param arg_take_focus Set to True to also give it the keyboard focus
+            '''
             _idaapi_activate_widget(self, arg_take_focus=arg_take_focus)
 
         focus = activate
 
         @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
         def close(self, arg_close_normally: bool = True) -> None:
-            ''' Close this TWidget '''
+            ''' Close this TWidget
+
+            @param arg_close_normally True --> as if the user pressed Enter, False --> as if the user pressed Esc
+            '''
             _idaapi_close_widget(self, arg_close_normally)
 
         @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -6293,6 +7136,7 @@ if _G_QT_IS_AVAILABLE:
         def window_title(self, arg_new_window_title: Optional[str] = "") -> str:
             ''' Get / set the window title
             @param arg_new_window_title Optional[str] Set to None to get the original window title, otherwise set to this. If set to empty string then just get the current window title
+            @return The window title, "<<< Invalid TWidget >>>" if this TWidget is not valid
             '''
             if arg_new_window_title is None:
                 l_PyQtWidget = self.as_PyQtWidget()
@@ -6309,7 +7153,10 @@ if _G_QT_IS_AVAILABLE:
 
         @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
         def __repr__(self) -> str:
-            ''' The type and the window title '''
+            ''' The type and the window title
+
+            @return The text
+            '''
             if self._m_IDAs_TWidget_ptr is None:
                 log_print("m_TWidget is not a valid TWidget", arg_type="ERROR")
                 return "<<< Invalid TWidget >>>"
@@ -6317,12 +7164,20 @@ if _G_QT_IS_AVAILABLE:
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def _idaapi_find_widget(arg_window_title: str) -> TWidget:
-        ''' Replacement for ida_kernwin.find_widget() '''
+        ''' Replacement for ida_kernwin.find_widget()
+
+        @param arg_window_title The window title, e.g. "Pseudocode-A"
+        @return The widget. OBS! You always get an object, the pointer in it is None if there is no such window
+        '''
         return TWidget(arg_window_title)
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def _idaapi_get_widget_title(arg_widget: TWidget) -> str:
-        ''' Replacement for ida_kernwin.get_widget_title() '''
+        ''' Replacement for ida_kernwin.get_widget_title()
+
+        @param arg_widget The widget, see TWidget
+        @return The window title, "<<< Invalid TWidget >>>" if the widget is not valid
+        '''
         if arg_widget._m_IDAs_TWidget_ptr is None:
             log_print("arg_TWidget.m_TWidget is None", arg_type="ERROR")
             return "<<< Invalid TWidget >>>"
@@ -6330,19 +7185,26 @@ if _G_QT_IS_AVAILABLE:
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def _idaapi_activate_widget(arg_widget: Union[TWidget, str], arg_take_focus: bool = True) -> None:
-        ''' Replacement for ida_kernwin.activate_widget() '''
+        ''' Replacement for ida_kernwin.activate_widget()
+
+        @param arg_widget The widget or the window title
+        @param arg_take_focus Set to True to also give it the keyboard focus
+        '''
         if isinstance(arg_widget, str):
             arg_widget = TWidget(arg_widget)
 
         if arg_widget.as_TWidget_ptr() is None:
             return
-        return _ida_kernwin.activate_widget(arg_widget._m_IDAs_TWidget_ptr, arg_take_focus)
+        _ida_kernwin.activate_widget(arg_widget._m_IDAs_TWidget_ptr, arg_take_focus)
+        return
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def _idaapi_display_widget(arg_widget: TWidget, arg_options: int = _ida_kernwin.WOPN_NOT_CLOSED_BY_ESC, arg_dest_ctrl: Optional[str] = None) -> None:
         '''Replacement for ida_kernwin.display_widget()
 
+        @param arg_widget The widget, see TWidget
         @param arg_options Flags from ida_kernwin.WOPN_* Read more: <https://cpp.docs.hex-rays.com/group___w_i_d_g_e_t___o_p_e_n.html>
+        @param arg_dest_ctrl The title of the window to dock it to, None --> IDA decides
 
         WARNING! Calling this on a window that has been closed crashes IDA. IDA Bug
         '''
@@ -6356,6 +7218,7 @@ if _G_QT_IS_AVAILABLE:
     def _idaapi_close_widget(arg_widget: TWidget, arg_options: bool = False) -> None:
         ''' Replacement for ida_kernwin.close_widget()
 
+        @param arg_widget The widget, see TWidget
         @param arg_options True --> form is closed normally as if the user pressed Enter. False --> form is closed abnormally as if the user pressed Esc.
         [arg_options at official docs](https://python.docs.hex-rays.com/ida_kernwin/index.html#ida_kernwin.Form.Close)
         '''
@@ -6368,13 +7231,19 @@ if _G_QT_IS_AVAILABLE:
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def _idaapi_get_current_widget() -> TWidget:
-        ''' Replacement for ida_kernwin.get_current_widget() '''
+        ''' Replacement for ida_kernwin.get_current_widget()
+
+        @return The widget
+        '''
         return TWidget(_ida_kernwin.get_current_widget())
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def _idaapi_get_current_viewer() -> Optional[TWidget]:
         ''' Replacement for ida_kernwin.get_current_viewer()
-        OBS! Viewer is a widget that is how you see the file. This can be IDA-View, Pseudocode or Hex View '''
+        OBS! Viewer is a widget that is how you see the file. This can be IDA-View, Pseudocode or Hex View
+
+        @return The viewer, None if there is none
+        '''
         l_current_viewer: Optional[Any] = _ida_kernwin.get_current_viewer()
         if l_current_viewer is None: # This can happen when all the viewer widgets are closed
             log_print("ida_kernwin.get_current_viewer() returned None", arg_type="ERROR")
@@ -6386,6 +7255,7 @@ if _G_QT_IS_AVAILABLE:
     def _idaapi_get_last_widget(arg_mask: int = _ida_kernwin.IWID_ALL) -> TWidget:
         ''' Replacement for ida_kernwin.get_last_widget()
         @param arg_mask an OR'ed set of ida_kernwin.IWID_* to limit the search to
+        @return The widget
         '''
         return TWidget(_ida_kernwin.get_last_widget(arg_mask))
 
@@ -6393,13 +7263,13 @@ if _G_QT_IS_AVAILABLE:
     def _idaapi_get_widget_type(arg_widget: TWidget) -> int:
         ''' replacement for ida_kernwin.get_widget_type()
 
-        @ return one of ida_kernwin.BWN_* ints on OK, -1 on error
+        @param arg_widget The widget, see TWidget
+        @return one of ida_kernwin.BWN_* ints on OK, -1 on error
 
         my_pseudocode_widget = community_base.TWidget("Pseudocode-A")
         widget_type = community_base._idaapi_get_widget_type(my_pseudocode_widget)
         if widget_type == ida_kernwin.BWN_PSEUDOCODE:
             print("We have a pseudocode window")
-
         '''
         if arg_widget._m_IDAs_TWidget_ptr is None:
             log_print("Cannot get the type since arg_widget._m_IDAs_TWidget_ptr is None", arg_type="ERROR")
@@ -6413,7 +7283,8 @@ if _G_QT_IS_AVAILABLE:
 
         [Read more at the official docs](https://cpp.docs.hex-rays.com/structvdui__t.html)
 
-        @ return ida_hexrays.vdui_t of the pseudocode window if OK, None otherwise
+        @param arg_widget The widget, see TWidget
+        @return ida_hexrays.vdui_t of the pseudocode window if OK, None otherwise
         '''
         if arg_widget._m_IDAs_TWidget_ptr is None:
             log_print("Cannot get the vdui_t since arg_widget._m_IDAs_TWidget_ptr is None", arg_type="ERROR")
@@ -6448,6 +7319,11 @@ if _G_QT_IS_AVAILABLE:
         get lines between places arg_from and arg_to in widget
 
         Code taken from examples: dump_selection.py but changed to fix the bug where the user select some bytes on on the same line
+
+        @param arg_TWidget The widget to read from
+        @param arg_from The start of the selection
+        @param arg_to The end of the selection
+        @return The lines without color codes
         """
 
         # TODO: This is working better than the old code but it still isn't correct. Interier comment will mess everything up
@@ -6457,28 +7333,28 @@ if _G_QT_IS_AVAILABLE:
         l_line_array.set_place(arg_from.at)
         res = []
         while True:
-            cur_place = l_line_array.get_place()
-            first_line_ref = _ida_kernwin.l_compare2(cur_place, arg_from.at, l_user_data)
-            last_line_ref = _ida_kernwin.l_compare2(cur_place, arg_to.at, l_user_data)
+            l_cur_place = l_line_array.get_place()
+            l_first_line_ref = _ida_kernwin.l_compare2(l_cur_place, arg_from.at, l_user_data)
+            l_last_line_ref = _ida_kernwin.l_compare2(l_cur_place, arg_to.at, l_user_data)
 
-            log_print(f"\n\nfirst_line_ref: {first_line_ref}, last_line_ref: {last_line_ref}", arg_debug)
-            if (first_line_ref == 0 and last_line_ref == 1) or (first_line_ref == 0 and last_line_ref == 0): # Special case where only 1 line is selected
-                log_print(f"first_line_ref: {first_line_ref}, last_line_ref: {last_line_ref}, special case with only 1 line. Changing to get_custom_viewer_curline()", arg_debug)
+            log_print(f"\n\nfirst_line_ref: {l_first_line_ref}, last_line_ref: {l_last_line_ref}", arg_debug)
+            if (l_first_line_ref == 0 and l_last_line_ref == 1) or (l_first_line_ref == 0 and l_last_line_ref == 0): # Special case where only 1 line is selected
+                log_print(f"first_line_ref: {l_first_line_ref}, last_line_ref: {l_last_line_ref}, special case with only 1 line. Changing to get_custom_viewer_curline()", arg_debug)
                 l_t_line =_ida_lines.tag_remove(_ida_kernwin.get_custom_viewer_curline(arg_TWidget.as_TWidget_ptr(), mouse=False))
                 res.append(l_t_line[arg_from.x : arg_to.x])
                 return res
 
-            if last_line_ref > 0: # beyond last line
-                log_print(f"first_line_ref: {first_line_ref}, last_line_ref: {last_line_ref}, breaking the loop", arg_debug)
+            if l_last_line_ref > 0: # beyond last line
+                log_print(f"first_line_ref: {l_first_line_ref}, last_line_ref: {l_last_line_ref}, breaking the loop", arg_debug)
                 break
 
             l_line = _ida_lines.tag_remove(l_line_array.down())
             log_print(f"l_line: {l_line}", arg_debug)
-            if last_line_ref == 0: # at last line
-                log_print(f"first_line_ref: {first_line_ref}, last_line_ref: {last_line_ref}, l_line: {l_line}, last line?", arg_debug)
+            if l_last_line_ref == 0: # at last line
+                log_print(f"first_line_ref: {l_first_line_ref}, last_line_ref: {l_last_line_ref}, l_line: {l_line}, last line?", arg_debug)
                 l_line = l_line[0:arg_to.x]
-            elif first_line_ref == 0: # at first line
-                log_print(f"first_line_ref: {first_line_ref}, last_line_ref: {last_line_ref}, l_line: {l_line}, first line?", arg_debug)
+            elif l_first_line_ref == 0: # at first line
+                log_print(f"first_line_ref: {l_first_line_ref}, last_line_ref: {l_last_line_ref}, l_line: {l_line}, first line?", arg_debug)
                 l_line = l_line[arg_from.x:]
             res.append(l_line)
 
@@ -6504,6 +7380,7 @@ if _G_QT_IS_AVAILABLE:
         ''' Returns the selected text, if no text is selected, then return empty string
 
         @param arg_TWidget The widget to get the selected text from, if set to None, then get the selected text from the last used widget
+        @return The text, empty string if no text is selected
 
         Code taken from examples: dump_selection.py
 
@@ -6521,12 +7398,17 @@ if _G_QT_IS_AVAILABLE:
             log_print(f"No text is selected in {l_view.window_title()}", arg_type="ERROR")
             return ""
 
-        lines = __widget_lines(l_view, l_from, l_to, arg_debug=arg_debug)
-        return "\n".join(lines)
+        l_lines = __widget_lines(l_view, l_from, l_to, arg_debug=arg_debug)
+        return "\n".join(l_lines)
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def ui_highlighted_identifier(arg_viewer: Optional[TWidget] = None, arg_allow_selected_text: bool = True) -> Optional[str]:
-        ''' If you have clicked in a window on an identifier so that the window highlights the identifier, this can read that identifier. '''
+        ''' If you have clicked in a window on an identifier so that the window highlights the identifier, this can read that identifier.
+
+        @param arg_viewer The window to read from, None --> the last used viewer
+        @param arg_allow_selected_text If no identifier is highlighted, then return the selected text instead
+        @return The identifier, empty string if there is none. None if it failed
+        '''
         # reg_read_bool() with the default True: IDA only writes the value to the registry when the user has changed it, so a missing value means "on" (the default)
         if not _ida_registry.reg_read_bool("AutoHighlight", True):
             log_print("You have turned off highlighting in Options -> General -> Browser -> Auto highlight the current identifier which means this function will not work", arg_type="ERROR")
@@ -6579,6 +7461,8 @@ if _G_QT_IS_AVAILABLE:
     def ida_main_window() -> Optional[TWidget]:
         ''' Get the top window. If you set the window title on this, then the IDA Process window title will be set
         The idea is that you can set the window title to give some info to the user
+
+        @return The main window, None if it could not be found
         '''
         for l_widget in QApplication.topLevelWidgets():
             if isinstance(l_widget, QMainWindow):
@@ -6589,6 +7473,9 @@ if _G_QT_IS_AVAILABLE:
 def jumpto(arg_ea: EvaluateType, arg_debug: bool = False) -> bool:
     ''' Moves the current (last used) view to show the address/name/label/register.
     Replacement for ida_kernwin.jumpto()
+
+    @param arg_ea Where to jump, see EvaluateType
+    @return True if everything is OK, False otherwise
     '''
     # TODO: Test how this plays with ida_domain
     l_addr: int = address(arg_ea, arg_debug=arg_debug)
@@ -6621,6 +7508,8 @@ def ida_output_text(arg_last_num_lines: int = -1, arg_clear_it_after: bool = Fal
     ''' Returns the text in the Output window (widget)
     @param arg_last_num_lines: int Get only the last X lines. -1 --> all lines
     @param arg_clear_it_after: After we have read the lines, clear the output
+    @return The lines
+
     This a way to get some information that are usually hard to find (like output from other plugins)
     '''
     res = _ida_kernwin.msg_get_lines(arg_last_num_lines)
@@ -6685,7 +7574,11 @@ def ida_output_text(arg_last_num_lines: int = -1, arg_clear_it_after: bool = Fal
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def lumina_pull_all(arg_primary_server: bool) -> bool:
-    ''' Pull all function info from a Lumina server '''
+    ''' Pull all function info from a Lumina server
+
+    @param arg_primary_server True --> the primary Lumina server, False --> the secondary
+    @return True if the action was started, otherwise False
+    '''
     # TODO: Is there any better way to control Lumina? Investigate ida_lumina.py
     if arg_primary_server:
         return _ida_kernwin.process_ui_action('LuminaPullAllMds') # Same as the Menu: Lumina -> Pull all (F12)
@@ -6695,7 +7588,12 @@ def lumina_pull_all(arg_primary_server: bool) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def lumina_push_all(arg_primary_server: bool) -> bool:
-    ''' Push all function info to a Lumina server '''
+    ''' Push all function info to a Lumina server
+    PRIVACY: This uploads the names, types and comments of all functions in the IDB. If you use the public server, then other people can read them
+
+    @param arg_primary_server True --> the primary Lumina server, False --> the secondary
+    @return True if the action was started, otherwise False
+    '''
     # TODO: Is there any better way to control Lumina? Investigate ida_lumina.py
     if arg_primary_server:
         return _ida_kernwin.process_ui_action('LuminaPushAllMds') # Same as the Menu: Lumina -> Push all (Ctrl + F12)
@@ -6714,6 +7612,10 @@ class LuminaRow():
     metadata: bytes     # The raw metadata blob (type, comments, frame, ...). ida_lumina.split_metadata(metadata) splits it into KVP's
 
     def __str__(self) -> str:
+        ''' The address, the current name and the name from Lumina as one line
+
+        @return The text
+        '''
         return f"0x{self.address:x}: {self.current_name} --> {self.lumina_name} (size: 0x{self.size:x}, frequency: {self.frequency}, score: {self.score})"
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -6796,6 +7698,8 @@ def _idaapi_reg_data_type(arg_key: str, arg_subkey: Optional[str] = None) -> int
     ''' Wrapper around ida_registry.reg_data_type() that honors the type hints
     regval_type_t is one of ida_registry.reg_sz, ida_registry.reg_binary or ida_registry.reg_dword
 
+    @param arg_key The name of the value
+    @param arg_subkey The key the value is in, None --> the root of IDA's registry
     @return -1 on fail (the arg_key does NOT exist) and the regval_type_t (int) otherwise
     '''
     # TODO: The subkey doesn't seem to work at all? I need to investigate...
@@ -6808,7 +7712,9 @@ def ida_registry_read(arg_key: str, arg_subkey: Optional[str] = None) -> Tuple[s
     r''' Read from IDAs registy, on Windows this is the Windows registry: Computer\HKEY_CURRENT_USER\SOFTWARE\Hex-Rays\IDA and on Linux/MAC IDA emulates a registry
     e.g. print(ida_registry_read("AutoHighlight"))
 
-    @ returns Tuple[reg_type: str, value: str]
+    @param arg_key The name of the value
+    @param arg_subkey The key the value is in, None --> the root of IDA's registry
+    @return Tuple[reg_type: str, value: str], reg_type is "ERROR" if it failed
     Read more <https://python.docs.hex-rays.com/namespaceida__registry.html>
     '''
 
@@ -6852,7 +7758,9 @@ def function_calling_convention(arg_ea: EvaluateType,
                                 arg_cached_cfunc: Optional[_ida_hexrays.cfuncptr_t] = None,
                                 arg_debug: bool = False) -> int:
     ''' Gets or sets the calling convention of a function
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
     @param arg_new_calling_convention ida_typeinf.CM_CC_* or the name of the calling convention, -1 means don't set any new calling convention
+    @param arg_cached_cfunc If you already have the decompiled function then send it in here to save time. None --> decompile() is called
     @return -1 on fail otherwise ida_typeinf.CM_CC_*
     '''
 
@@ -6906,8 +7814,9 @@ def function_calling_convention(arg_ea: EvaluateType,
     else:
         l_function_details.cc = res
 
-    l_function_tinfo.create_func(l_function_details)
-    _ = _ida_typeinf.apply_tinfo(l_function.start_ea, l_function_tinfo, _ida_typeinf.TINFO_DEFINITE)
+    if not l_function_tinfo.create_func(l_function_details) or not _ida_typeinf.apply_tinfo(l_function.start_ea, l_function_tinfo, _ida_typeinf.TINFO_DEFINITE):
+        log_print(f"Could not set the calling convention {_G_CALLING_CONVENTION_INT_TO_STR[res]} on the function at 0x{l_function.start_ea:x}", arg_type="ERROR")
+        return -1
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -6915,6 +7824,9 @@ def function_convert_to_usercall(arg_ea: EvaluateType, arg_debug: bool = False) 
     ''' Convert a function to __usercall (or __userpurge)
     Code was almost a pure copy from [HexraysPyTools](https://github.com/oopsmishap/HexRaysPyTools/blob/4742ce4ac7db72ad0cfb862d34cb15065b1b136e/HexRaysPyTools/callbacks/function_signature_modifiers.py#L15)
     Read more: <https://hex-rays.com/blog/igors-tip-of-the-week-51-custom-calling-conventions>
+
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
+    @return True if the function is __usercall/__userpurge now (or already was), False if it failed
     '''
     l_cfunc = decompile(arg_ea, arg_force_fresh_decompilation=True, arg_debug=arg_debug)
     l_calling_convention: int = function_calling_convention(arg_ea=arg_ea, arg_new_calling_convention=-1, arg_cached_cfunc=l_cfunc, arg_debug=arg_debug)
@@ -6922,21 +7834,30 @@ def function_convert_to_usercall(arg_ea: EvaluateType, arg_debug: bool = False) 
         log_print("Got invalid calling convention, aborting", arg_type="ERROR")
         return False
 
-    if l_calling_convention == _ida_typeinf.CM_CC_CDECL:
-        function_calling_convention(arg_ea=arg_ea, arg_new_calling_convention=_ida_typeinf.CM_CC_SPECIAL, arg_cached_cfunc=l_cfunc, arg_debug=arg_debug) # __usercall
-    elif l_calling_convention in (_ida_typeinf.CM_CC_STDCALL, _ida_typeinf.CM_CC_FASTCALL, _ida_typeinf.CM_CC_PASCAL, _ida_typeinf.CM_CC_THISCALL):
-        function_calling_convention(arg_ea=arg_ea, arg_new_calling_convention=_ida_typeinf.CM_CC_SPECIALP, arg_cached_cfunc=l_cfunc, arg_debug=arg_debug) # __userpurge
-    elif l_calling_convention == _ida_typeinf.CM_CC_ELLIPSIS:
-        function_calling_convention(arg_ea=arg_ea, arg_new_calling_convention=_ida_typeinf.CM_CC_SPECIALE, arg_cached_cfunc=l_cfunc, arg_debug=arg_debug)
-    elif l_calling_convention == _ida_typeinf.CM_CC_SPECIALP: # __userpurge
-        log_print(f"Function {_hex_str_if_int(arg_ea)} is already __userpurge", arg_type="WARNING")
-    elif l_calling_convention == _ida_typeinf.CM_CC_SPECIAL: # __usercall
-        log_print(f"Function {_hex_str_if_int(arg_ea)} is already __usercall", arg_type="WARNING")
-    return True
+    if l_calling_convention in (_ida_typeinf.CM_CC_SPECIAL, _ida_typeinf.CM_CC_SPECIALP, _ida_typeinf.CM_CC_SPECIALE):
+        log_print(f"Function {_hex_str_if_int(arg_ea)} is already {_G_CALLING_CONVENTION_INT_TO_STR[l_calling_convention]}", arg_type="WARNING") # __usercall, __userpurge or __usercall with ...
+        return True
+
+    l_new_calling_conventions: Dict[int, int] = {
+        _ida_typeinf.CM_CC_CDECL:    _ida_typeinf.CM_CC_SPECIAL,  # __usercall
+        _ida_typeinf.CM_CC_STDCALL:  _ida_typeinf.CM_CC_SPECIALP, # __userpurge
+        _ida_typeinf.CM_CC_FASTCALL: _ida_typeinf.CM_CC_SPECIALP,
+        _ida_typeinf.CM_CC_PASCAL:   _ida_typeinf.CM_CC_SPECIALP,
+        _ida_typeinf.CM_CC_THISCALL: _ida_typeinf.CM_CC_SPECIALP,
+        _ida_typeinf.CM_CC_ELLIPSIS: _ida_typeinf.CM_CC_SPECIALE}
+    if l_calling_convention not in l_new_calling_conventions:
+        log_print(f"I don't know how to convert {_G_CALLING_CONVENTION_INT_TO_STR.get(l_calling_convention, l_calling_convention)} to __usercall. Set the type of the function first, see set_type()", arg_type="ERROR")
+        return False
+    return function_calling_convention(arg_ea=arg_ea, arg_new_calling_convention=l_new_calling_conventions[l_calling_convention], arg_cached_cfunc=l_cfunc, arg_debug=arg_debug) != -1
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def function_set_return_type(arg_ea: EvaluateType, arg_new_ret_type: Union[str, _ida_typeinf.tinfo_t], arg_debug: bool = False) -> bool:
-    ''' Set the return type of a function '''
+    ''' Set the return type of a function
+
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
+    @param arg_new_ret_type The new return type, see get_type()
+    @return True if everything is OK, False otherwise
+    '''
     # TODO: Rewrite this as a get and set in the same?
     l_cfunc = decompile(arg_ea, arg_debug=arg_debug)
     if l_cfunc is None:
@@ -6970,13 +7891,13 @@ def file_generate(arg_outfile_type: Union[str, int],
     @param arg_outfile_type is either a string with the "ASM", "DIF", "EXE", "IDC", "LST" or "MAP". If it is an int, then it should be one of ida_loader.OFILE_*
     @param arg_out_file_path Filename to save to, it not set then use input_file.idb_path + "extension generated from the arg_outfile_type"
     @param arg_start_ea start from this EA (Effective Address), None (default) means input_file.min_ea. 0 is a valid address
-    @param arg_end_ea end at this EA (Effective Address), None (default) means input_file.max_ea
+    @param arg_end_ea end at this EA (Effective Address, exclusive), None (default) means input_file.max_ea. If it's a segment then we end at the end of that segment
     @param arg_flags see ida_loader.GENFLG_*
 
     @return The file path I wrote the result to, empty str if something failed
     '''
     # TODO: Verify this with IDA 9.5 since they changed how to generate the HTML at least
-    
+
     l_ofile_int_to_str = _int_to_str_dict_from_module(_ida_loader, "OFILE_.*")
     l_ofile_str_to_int = _dict_swap_key_and_value(l_ofile_int_to_str)
     if isinstance(arg_outfile_type, str):
@@ -6999,7 +7920,7 @@ def file_generate(arg_outfile_type: Union[str, int],
 
     l_outfile_path = arg_out_file_path if arg_out_file_path else input_file.idb_path + "." + l_expected_extension
     l_start_ea = input_file.min_ea if arg_start_ea is None else address(arg_start_ea, arg_debug=arg_debug)
-    l_end_ea = input_file.max_ea if arg_end_ea is None else address(arg_end_ea, arg_debug=arg_debug)
+    l_end_ea = input_file.max_ea if arg_end_ea is None else _address_range_end(arg_end_ea, arg_debug=arg_debug)
     if _ida_idaapi.BADADDR in (l_start_ea, l_end_ea):
         log_print(f"Could not resolve the range {_hex_str_if_int(arg_start_ea)} --> {_hex_str_if_int(arg_end_ea)}", arg_type="ERROR")
         return ""
@@ -7007,13 +7928,15 @@ def file_generate(arg_outfile_type: Union[str, int],
     # Code taken from https://github.com/HexRaysSA/IDAPython/blob/d12e31eae9d678f647013527596a715dd378f989/examples/disassembler/produce_lst_file.py#L32
     l_file_wrapper = _ida_fpro.qfile_t() # FILE * wrapper
     l_file_mode = "wb" if l_outfile_type == l_ofile_str_to_int["OFILE_EXE"] else "wt"
-    if l_file_wrapper.open(l_outfile_path, l_file_mode):
-        l_ren_file_res = _ida_loader.gen_file(l_outfile_type, l_file_wrapper.get_fp(), l_start_ea, l_end_ea, arg_flags)
-        if not l_ren_file_res:
-            log_print("ida_loader.gen_file() failed", arg_type="ERROR")
-        l_file_wrapper.close()
-    else:
+    if not l_file_wrapper.open(l_outfile_path, l_file_mode):
         log_print(f'Could not open "{l_outfile_path}"', arg_type="ERROR")
+        return ""
+
+    l_gen_file_res: int = _ida_loader.gen_file(l_outfile_type, l_file_wrapper.get_fp(), l_start_ea, l_end_ea, arg_flags)
+    l_file_wrapper.close()
+    log_print(f"ida_loader.gen_file() returned {l_gen_file_res}", arg_debug)
+    if l_gen_file_res == -1 or (l_outfile_type == l_ofile_str_to_int["OFILE_EXE"] and l_gen_file_res == 0): # EXE: 0 means that IDA can't make an exe file. Other files: the number of lines (0 is OK), -1 on error
+        log_print(f'ida_loader.gen_file() failed, "{l_outfile_path}" is not complete', arg_type="ERROR")
         return ""
 
     # gen_file_flags = {}
@@ -7036,12 +7959,20 @@ def file_generate(arg_outfile_type: Union[str, int],
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def __repr__type_address_str(arg_self: EvaluateType) -> str:
-    ''' repr with type, address and content '''
+    ''' repr with type, address and content
+
+    @param arg_self Any object with an address, see EvaluateType
+    @return The text
+    '''
     return f"{type(arg_self)} @ 0x{address(arg_self):x} which has str():\n{str(arg_self)}"
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def __repr__type_str(arg_self: Any) -> str:
-    ''' repr with type and content '''
+    ''' repr with type and content
+
+    @param arg_self Any object
+    @return The text
+    '''
     return f"{type(arg_self)} which has str():\n{str(arg_self)}"
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -7049,6 +7980,9 @@ def _instruction_is_same_as_nop(arg_instruction: EvaluateType, arg_debug: bool =
     ''' Given an instruction, check if the operation done by the instruction is not changing any state, e.g. mov rax, rax
 
     OBS! This list is _NOT_ all the NOPs there are. This list will get populated as the script evolves
+
+    @param arg_instruction The address of the instruction or the instruction itself, see EvaluateType
+    @return True if we know that it does nothing, otherwise False. None if there is no instruction
     '''
     l_ins = instruction(arg_instruction, arg_debug=arg_debug)
     if l_ins is None:
@@ -7071,7 +8005,11 @@ def _instruction_is_same_as_nop(arg_instruction: EvaluateType, arg_debug: bool =
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _instruction_jumps(arg_instruction: _ida_ua.insn_t) -> bool:
-    ''' Internal function. Processor independent: does the instruction have a jump xref (not a call) to another address? '''
+    ''' Internal function. Processor independent: does the instruction have a jump xref (not a call) to another address?
+
+    @param arg_instruction The instruction, see instruction()
+    @return True if it jumps, otherwise False
+    '''
     l_xref = _ida_xref.xrefblk_t()
     l_ok = l_xref.first_from(arg_instruction.ea, _ida_xref.XREF_FAR) # XREF_FAR (no ordinary flow) exists in IDA 8.4 and 9.x, XREF_CODE is new in IDA 9. We only look at fl_JN/fl_JF below anyway
     while l_ok:
@@ -7082,14 +8020,22 @@ def _instruction_jumps(arg_instruction: _ida_ua.insn_t) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _instruction_is_jmp(arg_instruction: _ida_ua.insn_t) -> bool:
-    ''' Internal function. Is the instruction an unconditional jump? The NN_* itypes are only valid on x86/x64, other processors use a generic check '''
+    ''' Internal function. Is the instruction an unconditional jump? The NN_* itypes are only valid on x86/x64, other processors use a generic check
+
+    @param arg_instruction The instruction, see instruction()
+    @return True if it's an unconditional jump, otherwise False
+    '''
     if _ida_idp.ph_get_id() == _ida_idp.PLFM_386:
         return arg_instruction.itype in [_ida_allins.NN_jmp, _ida_allins.NN_jmpshort, _ida_allins.NN_jmpfi, _ida_allins.NN_jmpni]
     return _instruction_jumps(arg_instruction) and _bool(_ida_idp.has_insn_feature(arg_instruction.itype, _ida_idp.CF_STOP)) # Jumps and does not continue to the next instruction
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _instruction_is_jcc(arg_instruction: _ida_ua.insn_t) -> bool:
-    ''' Internal function. Is the instruction a conditional jump? The NN_* itypes are only valid on x86/x64, other processors use a generic check '''
+    ''' Internal function. Is the instruction a conditional jump? The NN_* itypes are only valid on x86/x64, other processors use a generic check
+
+    @param arg_instruction The instruction, see instruction()
+    @return True if it's a conditional jump, otherwise False
+    '''
     if _ida_idp.ph_get_id() == _ida_idp.PLFM_386:
         return arg_instruction.itype in _conditional_jmps_x64
     return _instruction_jumps(arg_instruction) and not _bool(_ida_idp.has_insn_feature(arg_instruction.itype, _ida_idp.CF_STOP)) and not _ida_idp.is_call_insn(arg_instruction) # Jumps but can also continue to the next instruction
@@ -7147,7 +8093,11 @@ _patch_ida_class(_ida_funcs.func_t, 'is_lumina_name', property(fget=function_is_
 __GLOBAL_KEEP_REFERENCE_TO_AVOID_MEMORY_CORRUPTION__ = 0
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _function_arguments(arg_ea: EvaluateType, arg_debug: bool = False) -> Optional[_ida_typeinf.func_type_data_t]:
-    ''' Internal function. Gets the arguments to a function '''
+    ''' Internal function. Gets the arguments to a function
+
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
+    @return The arguments (you can loop over the object), None if it failed
+    '''
 
     global __GLOBAL_KEEP_REFERENCE_TO_AVOID_MEMORY_CORRUPTION__
     l_function = function(arg_ea, arg_debug=arg_debug)
@@ -7174,7 +8124,11 @@ _patch_ida_class(_ida_funcs.func_t.__call__, '__doc__', f"Calls the function via
 _patch_ida_class(_ida_funcs.func_t, '__bytes__', lambda f: read_bytes(f.start_ea, f.end_ea - f.start_ea)) # end_ea is exclusive, OBS! Function tails (chunks) are not included
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _argloc_t_type_to_str(arg_argloc: Union[_ida_typeinf.argloc_t, _ida_typeinf.funcarg_t]) -> Optional[str]:
-    ''' Internal function. Convert the int from argloc.atype() to a human readable string '''
+    ''' Internal function. Convert the int from argloc.atype() to a human readable string
+
+    @param arg_argloc The location of the argument, or the argument
+    @return The name of the type of location, None if it failed
+    '''
 
     l_argloc: _ida_typeinf.argloc_t = arg_argloc.argloc if isinstance(arg_argloc, _ida_typeinf.funcarg_t) else arg_argloc
     l_argloc_dict: Dict[int, str] = _int_to_str_dict_from_module(_ida_typeinf, "ALOC_.*") # l_argloc_dict[_ida_typeinf.ALOC_STACK: int] -> "ALOC_STACK": str
@@ -7190,7 +8144,11 @@ _patch_ida_class(_ida_typeinf.argloc_t, '__repr__', __repr__type_str)
 _patch_ida_class(_ida_typeinf.argloc_t, 'atype_as_str', property(fget=_argloc_t_type_to_str))
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _funcarg_t_str(arg_funcarg_t: _ida_typeinf.funcarg_t) -> str:
-    ''' Internal function. Makes a nice string from a ida_typeinf.funcarg_t object '''
+    ''' Internal function. Makes a nice string from a ida_typeinf.funcarg_t object
+
+    @param arg_funcarg_t The argument
+    @return The text
+    '''
 
     res = f"argument: '{str(arg_funcarg_t.type)} {arg_funcarg_t.name if arg_funcarg_t.name else '<no name>' }' with argument location: {str(arg_funcarg_t.argloc)}"
     if arg_funcarg_t.argloc.is_reg1():
@@ -7226,24 +8184,34 @@ _patch_ida_class(_ida_segment.segment_t, 'bits', property(fget=lambda self: 0x10
 _G_DATA_TYPE_SIZES_IN_BYTES: Dict[int, int] = {_ida_ua.dt_byte: 1, _ida_ua.dt_word: 2, _ida_ua.dt_dword: 4, _ida_ua.dt_qword: 8, _ida_ua.dt_float: 4, _ida_ua.dt_double: 8, _ida_ua.dt_byte16: 16, _ida_ua.dt_byte32: 32, _ida_ua.dt_byte64: 64, _ida_ua.dt_half: 2}
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _op_t_is_reg(self: _ida_ua.op_t, arg_register_name_or_index: Union[int, str, _ida_idp.reg_info_t]) -> bool:
-    ''' Replacement for ida_ua.op_t.is_reg() to allow to also check for register name or ida_idp.reg_info_t '''
+    ''' Replacement for ida_ua.op_t.is_reg() to allow to also check for register name or ida_idp.reg_info_t
+
+    @param arg_register_name_or_index The register number (works exactly as IDA's own is_reg()), the name of the register, e.g. "eax", or ida_idp.reg_info_t
+    @return True if the operand is that register. An operand that only uses the register in an address, e.g. [eax+4], gives False
+    '''
+    if self.type != _ida_ua.o_reg: # .reg shares memory with other fields in op_t, e.g. an immediate value has .reg == 0
+        return False
     if isinstance(arg_register_name_or_index, int):
         return self.reg == arg_register_name_or_index
+
+    l_reg_info: _ida_idp.reg_info_t
     if isinstance(arg_register_name_or_index, str):
         l_reg_info = _ida_idp.reg_info_t()
         if not _ida_idp.parse_reg_name(l_reg_info, arg_register_name_or_index):
             log_print("Invalid register name", arg_type="ERROR")
             return False
-
-        return l_reg_info.reg == self.reg and _G_DATA_TYPE_SIZES_IN_BYTES[self.dtype] == l_reg_info.size
-    # isinstance(arg_register_name_or_index, _ida_idp.reg_info_t):
-    return arg_register_name_or_index.reg == self.reg and _G_DATA_TYPE_SIZES_IN_BYTES[self.dtype] == arg_register_name_or_index.size
+    else:
+        l_reg_info = arg_register_name_or_index
+    return l_reg_info.reg == self.reg and _G_DATA_TYPE_SIZES_IN_BYTES.get(self.dtype) == l_reg_info.size
 
 _patch_ida_class(_ida_ua.op_t, 'is_reg', _op_t_is_reg)
 _operand_type = _int_to_str_dict_from_module(_ida_ua, "o_.*")
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _op_t__str__(self: _ida_ua.op_t, arg_debug: bool = False) -> str:
-    ''' Internal function. More verbose output in the __str__() of ida_ua.op_t '''
+    ''' Internal function. More verbose output in the __str__() of ida_ua.op_t
+
+    @return The operand as text, "<<< ... >>>" if it could not be parsed
+    '''
     if self.type == _ida_ua.o_void:
         return "<<< invalid operand >>> IDA use an ida_ua.op_t with .type == ida_ua.o_void to signal that it's invalid. I don't like this."
 
@@ -7284,16 +8252,20 @@ _patch_ida_class(_ida_ua.op_t, '__str__', _op_t__str__)
 _patch_ida_class(_ida_ua.op_t, '__repr__', lambda self: f"{type(self)} with operand_type {_operand_type.get(self.type, '<unknown ida_ua.o_???>')} which has str():\n{str(self)}")
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _op_t_to_register(arg_operand: _ida_ua.op_t, arg_debug: bool = False) -> Optional[_ida_idp.reg_info_t]:
-    ''' Get the register as ida_idp.reg_info_t '''
-    res = None
-    if arg_operand.type in [_ida_ua.o_reg, _ida_ua.o_displ, _ida_ua.o_phrase]:
-        l_reg_name = _ida_idp.get_reg_name(arg_operand.reg, _G_DATA_TYPE_SIZES_IN_BYTES[arg_operand.dtype])
-        res = _ida_idp.reg_info_t()
-        _ida_idp.parse_reg_name(res, l_reg_name)
-        log_print(f"res: {repr(res)}", arg_debug)
-        return res
+    ''' Get the register as ida_idp.reg_info_t. For an operand that is an address, e.g. [rbx+rcx*2+8], this is the base register (rbx)
 
-    # log_print(f"arg_operand is {str(arg_operand)} which is something I cannot handle right now", arg_type="ERROR")
+    @param arg_operand The operand
+    @return The register, None if the operand does not have a register
+    '''
+    if arg_operand.type == _ida_ua.o_reg:
+        return _register_info_from_index(arg_operand.reg, _G_DATA_TYPE_SIZES_IN_BYTES.get(arg_operand.dtype, 0))
+
+    if arg_operand.type in (_ida_ua.o_displ, _ida_ua.o_phrase):
+        if input_file.processor == 'metapc': # x86/x64: the base register can be in the SIB byte. OBS! dtype is the size of the data, the register always has the size of an address
+            return (_operand_parser(arg_operand, arg_debug=arg_debug) or {}).get('base_register')
+        return _register_info_from_index(arg_operand.reg, input_file.bits // 8)
+
+    log_print(f"The operand type 0x{arg_operand.type:x} does not have a register", arg_debug)
     return None
 
 _patch_ida_class(_ida_ua.op_t, 'register', property(fget=_op_t_to_register))
@@ -7351,8 +8323,8 @@ _patch_ida_class(_ida_hexrays.var_ref_t, '__repr__', __repr__type_str)
 _patch_ida_class(_ida_hexrays.vdui_t, '__str__', lambda self: f"Window title: {TWidget(self.ct).window_title()}, function name: {name(self.cfunc)}")
 _patch_ida_class(_ida_hexrays.vdui_t, '__repr__', __repr__type_str)
 _patch_ida_class(_ida_hexrays.ctree_items_t, '__repr__', lambda self: f"{type(self)} which looks like:\n[{', '.join([str(citem) for citem in self])}]")
-_patch_ida_class(_ida_idd.Appcall_callable__, '__str__', lambda self: str(function(self)))
-_patch_ida_class(_ida_idd.Appcall_callable__, '__repr__', __repr__type_address_str)
+_patch_ida_class(_ida_idd.Appcall_callable__, '__str__', lambda self: f"{name(self.ea)}: {self.tif}") # .tif is the prototype, .type is the same thing as raw bytes
+_patch_ida_class(_ida_idd.Appcall_callable__, '__repr__', lambda self: f"{type(self)} @ 0x{self.ea:x} which has str():\n{str(self)}")
 _patch_ida_class(_ida_typeinf.enum_member_t, '__str__', lambda self: f"{self.name} = 0x{self.value:x}, // {self.value}")
 _patch_ida_class(_ida_typeinf.enum_member_t, '__repr__', __repr__type_str)
 _patch_ida_class(_ida_typeinf.enum_type_data_t, '__repr__', lambda self: "\n".join([str(member) for member in self]))
@@ -7375,7 +8347,10 @@ _patch_ida_class(_idautils.Strings.StringItem, "synthetic_provider", property(fg
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_appcall_on_Windows(arg_debug: bool = False) -> bool:
-    ''' Test appcall on Windows. Needs a running process. '''
+    ''' Test appcall on Windows. Needs a running process.
+
+    @return True if all checks are OK, False otherwise
+    '''
     res = True
     l_GetProcessHeap_res = win_GetProcessHeap(arg_debug=arg_debug)
     if l_GetProcessHeap_res is None:
@@ -7393,6 +8368,8 @@ def _test_appcall_on_Windows(arg_debug: bool = False) -> bool:
 def _test_mem_alloc_write_read(arg_debug: bool = False) -> bool:
     ''' Tests: allocate_memory_in_target(), write_string(), write_bytes(), read_bytes(), string()
         Needs a running process.
+
+        @return True if all checks are OK, False otherwise
     '''
     res = True
     l_memory = allocate_memory_in_target(0x1000, arg_debug=arg_debug)
@@ -7465,6 +8442,8 @@ def _test_mem_alloc_write_read(arg_debug: bool = False) -> bool:
 def _test_modules_on_Windows(arg_debug: bool = False) -> bool:
     ''' Tests: modules(), read_bytes()
         Needs a running process.
+
+        @return True if all checks are OK, False otherwise
     '''
     l_modules = modules(arg_debug=arg_debug)
     if l_modules is None:
@@ -7480,7 +8459,10 @@ def _test_modules_on_Windows(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_eval_expression(arg_debug: bool = False) -> bool:
-    ''' Tests: eval_expression() '''
+    ''' Tests: eval_expression()
+
+    @return True if all checks are OK, False otherwise
+    '''
     res = True
     res &= (eval_expression("11") == 0x0B)
     log_print(f'Test 1: {res}', arg_debug)
@@ -7503,6 +8485,8 @@ def _test_eval_expression(arg_debug: bool = False) -> bool:
 def _test_TWidget(arg_debug: bool = False) -> bool:
     ''' Tests: TWidget(), needs Qt
     OBS! I have gotten cases where this crash IDA but I can't reliable reproduce it :-(
+
+    @return True if all checks are OK, False otherwise
     '''
     if not _G_QT_IS_AVAILABLE:
         log_print("Qt is not available, failing test", arg_type="ERROR")
@@ -7519,32 +8503,35 @@ def _test_TWidget(arg_debug: bool = False) -> bool:
     log_print(f"l_current_viewer: {l_current_viewer}", arg_debug)
 
     l_funcs_TWidget_ptr = _ida_kernwin.open_disasm_window("test_window") # open_disasm_window() has the side effect that it sets get_current_viewer() and when we close it later, get_current_viewer() will then return None
-    test_1 = TWidget(l_funcs_TWidget_ptr)
-    log_print(str(test_1), arg_debug)
-    test_2 = TWidget(test_1)
-    log_print(str(test_2), arg_debug)
-    test_3 = TWidget(test_2.as_PyQtWidget())
-    log_print(str(test_3), arg_debug)
-    test_4 = TWidget(test_3.window_title())
-    log_print(str(test_4), arg_debug)
+    l_test_1 = TWidget(l_funcs_TWidget_ptr)
+    log_print(str(l_test_1), arg_debug)
+    l_test_2 = TWidget(l_test_1)
+    log_print(str(l_test_2), arg_debug)
+    l_test_3 = TWidget(l_test_2.as_PyQtWidget())
+    log_print(str(l_test_3), arg_debug)
+    l_test_4 = TWidget(l_test_3.window_title())
+    log_print(str(l_test_4), arg_debug)
 
     _idaapi_request_refresh()
 
-    res &= test_1.window_title() == test_2.window_title()
-    log_print(f"test_1.window_title() == test_2.window_title() -> {test_1.window_title()} == {test_2.window_title()}", arg_debug)
-    res &= test_2.window_title() == test_3.window_title()
-    log_print(f"test_2.window_title() == test_3.window_title() -> {test_2.window_title()} == {test_3.window_title()}", arg_debug)
-    res &= test_3.window_title() == test_4.window_title()
-    log_print(f"test_3.window_title() == test_4.window_title() -> {test_3.window_title()} == {test_4.window_title()}", arg_debug)
-    test_1.close()
-    test_2.close()
-    test_3.close()
-    test_4.close()
+    res &= l_test_1.window_title() == l_test_2.window_title()
+    log_print(f"test_1.window_title() == test_2.window_title() -> {l_test_1.window_title()} == {l_test_2.window_title()}", arg_debug)
+    res &= l_test_2.window_title() == l_test_3.window_title()
+    log_print(f"test_2.window_title() == test_3.window_title() -> {l_test_2.window_title()} == {l_test_3.window_title()}", arg_debug)
+    res &= l_test_3.window_title() == l_test_4.window_title()
+    log_print(f"test_3.window_title() == test_4.window_title() -> {l_test_3.window_title()} == {l_test_4.window_title()}", arg_debug)
+    l_test_1.close()
+    l_test_2.close()
+    l_test_3.close()
+    l_test_4.close()
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_Qt_stuff(arg_debug: bool = False) -> bool:
-    ''' Tests: Qt stuff. This will make sure that PySide6/PyQt5 works as expected '''
+    ''' Tests: Qt stuff. This will make sure that PySide6/PyQt5 works as expected
+
+    @return True if all checks are OK, False otherwise
+    '''
     if not _G_QT_IS_AVAILABLE:
         log_print("Qt is not available, failing test", arg_type="ERROR")
         return False
@@ -7559,7 +8546,10 @@ def _test_Qt_stuff(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_decompiler(arg_debug: bool = False) -> bool:
-    ''' Tests: decompiler. Works with and without a debugger, see _test_code_address() '''
+    ''' Tests: decompiler. Works with and without a debugger, see _test_code_address()
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_code_ea: Optional[int] = _test_code_address(arg_debug=arg_debug)
     if l_code_ea is None:
         log_print("No code in the IDB to test on", arg_type="ERROR")
@@ -7570,8 +8560,11 @@ def _test_decompiler(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_licence(arg_debug: bool = False) -> bool:
-    ''' Tests: licence '''
-    
+    ''' Tests: licence
+
+    @return True if all checks are OK, False otherwise
+    '''
+
     # TODO: Add code for the new ida_license module
     l_licence = ida_license_info(arg_delete_user_info_from_IDB=False)
     log_print(f"licence: {l_licence}", arg_debug)
@@ -7579,14 +8572,20 @@ def _test_licence(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_decompiler_comments(arg_debug: bool = False) -> bool:
-    ''' Tests: decompiler comments '''
+    ''' Tests: decompiler comments
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_comments = decompiler_comments(arg_debug=arg_debug)
     log_print(f"decompiler comments: {l_comments}", arg_debug)
     return l_comments is not None
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_relative_virtual_address(arg_debug: bool = False) -> bool:
-    ''' Tests: relative_virtual_address. The part with arg_from_DLL_base=True requires a running process in a Windows system, it is skipped without one. '''
+    ''' Tests: relative_virtual_address. The part with arg_from_DLL_base=True requires a running process in a Windows system, it is skipped without one.
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_rva_of_ep = relative_virtual_address(input_file.entry_point, arg_from_DLL_base=False, arg_debug=arg_debug)
     res = _test_check("relative_virtual_address(entry point) == entry point - imagebase", l_rva_of_ep == input_file.entry_point - input_file.imagebase, l_rva_of_ep, arg_debug)
     if not (debugger_is_active() and process_is_suspended()):
@@ -7611,6 +8610,8 @@ def _test_relative_virtual_address(arg_debug: bool = False) -> bool:
 def _test_convert_to_usercall(arg_debug: bool = False) -> bool:
     ''' Convert the entry point to usercall and verify that it has __userpurge or __usercall in the prototype.
         Requires an active debugging session.
+
+        @return True if all checks are OK, False otherwise
     '''
     l_function_to_convert = "kernelbase_LoadLibraryA"
     # The DLL is only loaded in the debugger and not analyzed, function() only creates code + function when explicitly asked to
@@ -7633,7 +8634,10 @@ def _test_convert_to_usercall(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_input_file(arg_debug: bool = False) -> bool:
-    ''' Test the input file object '''
+    ''' Test the input file object
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_info = str(input_file) # Some properties will make call chain to ctypes also
     log_print(f"l_info:\n{l_info}", arg_debug)
     res = l_info != ""
@@ -7641,7 +8645,10 @@ def _test_input_file(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_GetProcAddress_on_Windows(arg_debug: bool = False) -> bool:
-    ''' Test GetProcAddress(), needs an active debugging session '''
+    ''' Test GetProcAddress(), needs an active debugging session
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_module: str = "kernel32"
     l_function_to_test = "LoadLibraryA"
     l_LoadLibraryA_addr = win_GetProcAddress(l_module, l_function_to_test)
@@ -7655,7 +8662,10 @@ def _test_GetProcAddress_on_Windows(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_virtual_address_to_file_offset_and_back_again(arg_debug: bool = False) -> bool:
-    ''' Test to convert an VA -> FO -> VA again '''
+    ''' Test to convert an VA -> FO -> VA again
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_virtual_address_to_test = input_file.entry_point
     l_file_offset = virtual_address_to_fileoffset(l_virtual_address_to_test)
     if l_file_offset == -1:
@@ -7668,7 +8678,10 @@ def _test_virtual_address_to_file_offset_and_back_again(arg_debug: bool = False)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_save_database(arg_debug: bool = False) -> bool:
-    ''' Test ida_save_database() '''
+    ''' Test ida_save_database()
+
+    @return True if all checks are OK, False otherwise
+    '''
     import tempfile
     res = False
     with tempfile.TemporaryDirectory() as l_temp_dir:
@@ -7680,7 +8693,10 @@ def _test_save_database(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_python_load_module(arg_debug: bool = False) -> bool:
-    ''' Test _python_load_module() '''
+    ''' Test _python_load_module()
+
+    @return True if all checks are OK, False otherwise
+    '''
     import tempfile
     res = False
     with tempfile.TemporaryDirectory() as l_temp_dir:
@@ -7697,7 +8713,10 @@ def _test_python_load_module(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_pe_header_linker_version(arg_debug: bool = False) -> bool:
-    ''' Test pe_header_linker_version() '''
+    ''' Test pe_header_linker_version()
+
+    @return True if all checks are OK, False otherwise
+    '''
     res = False
     (l_major, l_minor) = pe_header_linker_version()
     res = l_major > 0 or l_minor > 0
@@ -7706,7 +8725,10 @@ def _test_pe_header_linker_version(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_imports_and_exports(arg_debug: bool = False) -> bool:
-    ''' Test getting all imports and exports '''
+    ''' Test getting all imports and exports
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_imports = imports(arg_debug=arg_debug)
     l_exports = exports(arg_debug=arg_debug)
     return len(l_imports) >= 1 and len(l_exports) >= 1
@@ -7737,7 +8759,10 @@ def _test_code_address(arg_debug: bool = False) -> Optional[int]:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_instruction(arg_debug: bool = False) -> bool:
-    ''' Test to decode bytes into an instruction. Works with and without a debugger, see _test_code_address() '''
+    ''' Test to decode bytes into an instruction. Works with and without a debugger, see _test_code_address()
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_code_ea: Optional[int] = _test_code_address(arg_debug=arg_debug)
     if l_code_ea is None:
         log_print("No code in the IDB to test on", arg_type="ERROR")
@@ -7782,7 +8807,10 @@ def _test_instruction(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_bug_report(arg_debug: bool = False) -> bool:
-    ''' Test to create a bug report '''
+    ''' Test to create a bug report
+
+    @return True if all checks are OK, False otherwise
+    '''
     log_print("There will be 2 lines printed in the console that are part of the testing. Ignore them.", arg_type="INFO")
     l_bug_report = bug_report("TEST of bug report")
     log_print(f"Removing file {l_bug_report}", arg_type="INFO")
@@ -7791,28 +8819,40 @@ def _test_bug_report(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_ida_is_running_in_batch_mode(arg_debug: bool = False) -> bool:
-    ''' Test if reading from the cvar works. The expected answer depends on how IDA was started, see ida_is_running_in_batch_mode() '''
+    ''' Test if reading from the cvar works. The expected answer depends on how IDA was started, see ida_is_running_in_batch_mode()
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_expected: bool = _G_IS_IDA_LIBRARY or "-A" in ida_arguments() # idalib/ida_domain and "ida.exe -A" are batch mode, the normal GUI is not
     l_got: bool = ida_is_running_in_batch_mode()
     return _test_check(f"ida_is_running_in_batch_mode() == {l_expected} (idalib: {_G_IS_IDA_LIBRARY}, arguments: {ida_arguments()})", l_got == l_expected, l_got, arg_debug)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_notepad_text(arg_debug: bool = False) -> bool:
-    ''' Test if writing and reading from the internal notepad works '''
+    ''' Test if writing and reading from the internal notepad works
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_text_to_write = "This text is just a test!"
     l_read = notepad_text(arg_text=l_text_to_write)
     return l_text_to_write == l_read
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_hex_dump(arg_debug: bool = False) -> bool:
-    ''' Test if hexdump works '''
+    ''' Test if hexdump works
+
+    @return True if all checks are OK, False otherwise
+    '''
     log_print("There will be a line printed in the console that is part of the testing. Ignore it.", arg_type="INFO")
     hex_dump(arg_ea=here(), arg_len=0x10, arg_width=0x20, arg_unprintable_char="-", arg_debug=arg_debug)
     return True
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_licence_ex(arg_debug: bool = False) -> bool:
-    ''' Test if we can read the license info '''
+    ''' Test if we can read the license info
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_license_info = ida_license_info_ex()
     if l_license_info is None:
         log_print("l_license_info is None", arg_debug)
@@ -7822,7 +8862,10 @@ def _test_licence_ex(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_ida_domain(arg_debug: bool = False) -> bool:
-    ''' Test how we compare to ida_domain '''
+    ''' Test how we compare to ida_domain
+
+    @return True if all checks are OK, False otherwise
+    '''
     try:
         import ida_domain as _ida_domain
     except ImportError:
@@ -7843,6 +8886,8 @@ _g_test_scratch_memory: Optional[int] = None
 def _test_scratch_memory(arg_debug: bool = False) -> Optional[int]:
     ''' Internal function for the tests. 0x1000 bytes in the debugged process that the tests can write whatever they want to.
         Allocated once and reused by all tests. Needs a running process.
+
+        @return The address of the memory, None if it failed
     '''
     global _g_test_scratch_memory
     if _g_test_scratch_memory is None:
@@ -7855,6 +8900,8 @@ def _test_scratch_memory(arg_debug: bool = False) -> Optional[int]:
 def _test_operand_parser_x64(arg_debug: bool = False) -> bool:
     ''' Tests: _operand_parser() / insn_t.operands_as_dict with REX extended SIB (r8-r15), index r12 (low bits == "no index") and scale 1.
         Needs a running 64-bit process.
+
+        @return True if all checks are OK, False otherwise
     '''
     if input_file.bits != 64:
         log_print("_test_operand_parser_x64 only works on 64-bit files, skipping", arg_type="WARNING")
@@ -7889,6 +8936,8 @@ def _test_operand_parser_x64(arg_debug: bool = False) -> bool:
 def _test_instruction_is_same_as_nop(arg_debug: bool = False) -> bool:
     ''' Tests: insn_t.is_same_as_nop. In 64-bit code "mov eax, eax" zero extends rax so it is NOT a NOP.
         Needs a running 64-bit process.
+
+        @return True if all checks are OK, False otherwise
     '''
     if input_file.bits != 64:
         log_print("_test_instruction_is_same_as_nop only works on 64-bit files, skipping", arg_type="WARNING")
@@ -7917,7 +8966,10 @@ def _test_instruction_is_same_as_nop(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_fix_assembly(arg_debug: bool = False) -> bool:
-    ''' Tests: _fix_assembly(). " near ptr " must be removed and hex numbers that start with a letter need a leading 0 '''
+    ''' Tests: _fix_assembly(). " near ptr " must be removed and hex numbers that start with a letter need a leading 0
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_test_cases = {"call near ptr sub_1":  "call sub_1",
                     "mov eax, 0xdeadbeef":  "mov eax, 0deadbeefh",
                     "mov eax, 0x12":        "mov eax, 12h",
@@ -7932,7 +8984,10 @@ def _test_fix_assembly(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_pointer_write(arg_debug: bool = False) -> bool:
-    ''' Tests: pointer() with values that are not addresses (NULL, a random value and -1). Needs a running process. '''
+    ''' Tests: pointer() with values that are not addresses (NULL, a random value and -1). Needs a running process.
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_memory = _test_scratch_memory(arg_debug=arg_debug)
     if l_memory is None:
         return False
@@ -7954,6 +9009,8 @@ def _test_pointer_write(arg_debug: bool = False) -> bool:
 def _test_eval_expression_words_are_not_numbers(arg_debug: bool = False) -> bool:
     ''' Tests: the regexp fallback in eval_expression() and that address("+<unknown>") does not crash.
         OBS! eval_expression("decade") == 0xdecade is CORRECT: ida_kernwin.str2ea() itself reads a bare hex word as a number (if there is no name like that)
+
+        @return True if all checks are OK, False otherwise
     '''
     res = True
     l_value = eval_expression("x401000", arg_supress_error=True) # Regexp fallback: "x" + hex with digits
@@ -7978,7 +9035,10 @@ def _test_eval_expression_words_are_not_numbers(arg_debug: bool = False) -> bool
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_name_demangle(arg_debug: bool = False) -> bool:
-    ''' Tests: name(arg_demangle_name=True) on a name that is NOT mangled must return the name and not "" '''
+    ''' Tests: name(arg_demangle_name=True) on a name that is NOT mangled must return the name and not ""
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_function = function(input_file.entry_point, arg_debug=arg_debug)
     if l_function is None:
         log_print("No function at the entry point", arg_type="ERROR")
@@ -7991,7 +9051,10 @@ def _test_name_demangle(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_virtual_address_to_module_and_offset(arg_debug: bool = False) -> bool:
-    ''' Tests: virtual_address_to_module_and_offset() returns "<module> + 0x<offset>" (it used to crash without a debugger) '''
+    ''' Tests: virtual_address_to_module_and_offset() returns "<module> + 0x<offset>" (it used to crash without a debugger)
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_res = virtual_address_to_module_and_offset(input_file.entry_point, arg_debug=arg_debug)
     log_print(f"virtual_address_to_module_and_offset(entry_point) --> '{l_res}'", arg_debug)
     return not l_res.startswith("<<<") and " + 0x" in l_res
@@ -8000,6 +9063,8 @@ def _test_virtual_address_to_module_and_offset(arg_debug: bool = False) -> bool:
 def _test_comment_append_no_duplicates(arg_debug: bool = False) -> bool:
     ''' Tests: _comment_append() appends to the disassembly comment only once and does not copy other comment levels into it.
         Uses the first data item in the input file and restores the comment afterwards.
+
+        @return True if all checks are OK, False otherwise
     '''
     l_data_ea: int = _ida_idaapi.BADADDR
     for l_segment in segments():
@@ -8033,7 +9098,10 @@ def _test_comment_append_no_duplicates(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_function_bytes(arg_debug: bool = False) -> bool:
-    ''' Tests: bytes(func_t) includes the last byte of the function '''
+    ''' Tests: bytes(func_t) includes the last byte of the function
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_function = function(input_file.entry_point, arg_debug=arg_debug)
     if l_function is None:
         log_print("No function at the entry point", arg_type="ERROR")
@@ -8044,7 +9112,10 @@ def _test_function_bytes(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_search_binary_backward(arg_debug: bool = False) -> bool:
-    ''' Tests: search_binary() with BIN_SEARCH_BACKWARD finds the same hits as a forward search (it used to find the same hit forever) '''
+    ''' Tests: search_binary() with BIN_SEARCH_BACKWARD finds the same hits as a forward search (it used to find the same hit forever)
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_segment = segment(input_file.entry_point, arg_debug=arg_debug)
     l_pattern_bytes = read_bytes(input_file.entry_point, 4, arg_debug=arg_debug)
     if l_segment is None or l_pattern_bytes is None:
@@ -8053,14 +9124,17 @@ def _test_search_binary_backward(arg_debug: bool = False) -> bool:
     l_pattern = " ".join(hex_parse(l_pattern_bytes))
     l_forward = search_binary(l_pattern, arg_min_ea=l_segment.start_ea, arg_max_ea=l_segment, arg_max_hits=0, arg_debug=arg_debug)
     l_backward = search_binary(l_pattern, arg_min_ea=l_segment.start_ea, arg_max_ea=l_segment, arg_flags=_ida_bytes.BIN_SEARCH_BACKWARD, arg_max_hits=0, arg_debug=arg_debug)
-    log_print(f"forward: {[hex(x) for x in l_forward or []]}, backward: {[hex(x) for x in l_backward or []]}", arg_debug)
+    log_print(f"forward: {[hex(l_ea) for l_ea in l_forward or []]}, backward: {[hex(l_ea) for l_ea in l_backward or []]}", arg_debug)
     if not l_forward or l_backward is None:
         return False
     return input_file.entry_point in l_forward and sorted(l_backward) == l_forward and len(set(l_backward)) == len(l_backward)
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_segment_permissions(arg_debug: bool = False) -> bool:
-    ''' Tests: segment_t.writable setter changes the segment (it used to never call segment_t.update()). Uses the scratch memory segment and restores it. '''
+    ''' Tests: segment_t.writable setter changes the segment (it used to never call segment_t.update()). Uses the scratch memory segment and restores it.
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_memory = _test_scratch_memory(arg_debug=arg_debug)
     if l_memory is None:
         return False
@@ -8081,7 +9155,10 @@ def _test_segment_permissions(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_dump_to_disk_uses_arguments(arg_debug: bool = False) -> bool:
-    ''' Tests: dump_to_disk(address, length) dumps what we ask for and not what is selected / under the cursor in the GUI '''
+    ''' Tests: dump_to_disk(address, length) dumps what we ask for and not what is selected / under the cursor in the GUI
+
+    @return True if all checks are OK, False otherwise
+    '''
     import tempfile
     l_length = 0x10
     l_expected = read_bytes(input_file.entry_point, l_length, arg_debug=arg_debug)
@@ -8098,7 +9175,10 @@ def _test_dump_to_disk_uses_arguments(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_decompile_many(arg_debug: bool = False) -> bool:
-    ''' Tests: decompile_many() on 2 functions (it used to pass the raw argument list to IDA instead of the resolved addresses) '''
+    ''' Tests: decompile_many() on 2 functions (it used to pass the raw argument list to IDA instead of the resolved addresses)
+
+    @return True if all checks are OK, False otherwise
+    '''
     if not _ida_hexrays.init_hexrays_plugin():
         log_print("No decompiler, skipping _test_decompile_many", arg_type="WARNING")
         return True
@@ -8116,14 +9196,23 @@ def _test_decompile_many(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_check(arg_name: str, arg_ok: bool, arg_got: Any, arg_debug: bool = False) -> bool:
-    ''' Internal function for the tests. Logs the result of ONE check (and what we got if it failed) and returns arg_ok so it can be used as: res &= _test_check(...) '''
+    ''' Internal function for the tests. Logs the result of ONE check (and what we got if it failed) and returns arg_ok so it can be used as: res &= _test_check(...)
+
+    @param arg_name What is tested
+    @param arg_ok Is the result correct?
+    @param arg_got What we got, written to the log if arg_ok is False
+    @return arg_ok
+    '''
     log_print(f"{arg_name}: {arg_ok} (got {_hex_str_if_int(arg_got)})", arg_debug)
     log_print(f"<<< FAILED >>> {arg_name}: got {_hex_str_if_int(arg_got)}", arg_actually_print=not arg_ok, arg_type="ERROR")
     return arg_ok
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_fast_execution(arg_debug: bool = False) -> bool:
-    ''' Tests: fast_execution() turns the pydantic validation off and on at runtime (swaps globals, aliases, methods and patched IDA classes), and the state is restored afterwards. '''
+    ''' Tests: fast_execution() turns the pydantic validation off and on at runtime (swaps globals, aliases, methods and patched IDA classes), and the state is restored afterwards.
+
+    @return True if all checks are OK, False otherwise
+    '''
     from pydantic import ValidationError
     l_old_state: bool = _G_FAST_EXECUTION
     res = True
@@ -8169,7 +9258,10 @@ def _test_fast_execution(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_hex_parse(arg_debug: bool = False) -> bool:
-    ''' Tests: hex_parse() on the different kinds of input it understands. The regexps are easy to break. '''
+    ''' Tests: hex_parse() on the different kinds of input it understands. The regexps are easy to break.
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_test_cases: List[Tuple[BufferType, List[str]]] = [("aa bb cc", ['aa', 'bb', 'cc']), # Plain hex with spaces
                     ("aa-bb-cc",                  ['aa', 'bb', 'cc']), # Dashes
                     ("00401000 aa bb cc",         ['aa', 'bb', 'cc']), # Address prefix from a hex dump
@@ -8183,7 +9275,10 @@ def _test_hex_parse(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_int_to_str_dict_from_module(arg_debug: bool = False) -> bool:
-    ''' Tests: _int_to_str_dict_from_module() which a lot of the code use to make IDA constants readable. Breaks if IDA renames/renumbers constants. '''
+    ''' Tests: _int_to_str_dict_from_module() which a lot of the code use to make IDA constants readable. Breaks if IDA renames/renumbers constants.
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_operand_types = _int_to_str_dict_from_module(_ida_ua, "o_.*")
     res = True
     res &= _test_check("o_void", l_operand_types.get(_ida_ua.o_void) == "o_void", l_operand_types.get(_ida_ua.o_void), arg_debug)
@@ -8194,7 +9289,10 @@ def _test_int_to_str_dict_from_module(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_demangle_string(arg_debug: bool = False) -> bool:
-    ''' Tests: demangle_string() via ida_name.demangle_name() on a MSVC mangled name and on a name that is not mangled '''
+    ''' Tests: demangle_string() via ida_name.demangle_name() on a MSVC mangled name and on a name that is not mangled
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_demangled = demangle_string("?foo@@YAXXZ", arg_debug=arg_debug) # void __cdecl foo(void)
     res = True
     res &= _test_check("demangle_string('?foo@@YAXXZ')", "foo(" in l_demangled and "void" in l_demangled, l_demangled, arg_debug)
@@ -8204,7 +9302,10 @@ def _test_demangle_string(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_encoding_round_trip(arg_debug: bool = False) -> bool:
-    ''' Tests: _encoding_to_strtype() --> _idaapi_encoding_from_strtype() gives back the same encoding. Uses the encoding list in the IDB. '''
+    ''' Tests: _encoding_to_strtype() --> _idaapi_encoding_from_strtype() gives back the same encoding. Uses the encoding list in the IDB.
+
+    @return True if all checks are OK, False otherwise
+    '''
     res = True
     for l_encoding in ("utf-8", "utf-16LE"):
         l_strtype = _encoding_to_strtype(l_encoding, arg_debug=arg_debug)
@@ -8215,7 +9316,10 @@ def _test_encoding_round_trip(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_get_type_and_parse_decl(arg_debug: bool = False) -> bool:
-    ''' Tests: get_type() from C declarations, from the type library (TIL) and pointer_size() '''
+    ''' Tests: get_type() from C declarations, from the type library (TIL) and pointer_size()
+
+    @return True if all checks are OK, False otherwise
+    '''
     res = True
     l_int = get_type("int", arg_debug=arg_debug)
     res &= _test_check("get_type('int').get_size() == 4", l_int is not None and l_int.get_size() == 4, l_int, arg_debug)
@@ -8223,7 +9327,7 @@ def _test_get_type_and_parse_decl(arg_debug: bool = False) -> bool:
     res &= _test_check("get_type('void *').get_size() == pointer_size()", l_pointer is not None and l_pointer.get_size() == pointer_size(arg_debug=arg_debug), l_pointer, arg_debug)
     res &= _test_check("pointer_size() == bits // 8", pointer_size(arg_debug=arg_debug) == input_file.bits // 8, pointer_size(arg_debug=arg_debug), arg_debug)
     # In notepad.exe the name CreateFileW is the import table slot, so the type there is a function POINTER. Both are OK.
-    
+
     l_CreateFileW_type = "HANDLE __stdcall(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)"
     res &= set_type("CreateFileW", l_CreateFileW_type)
     l_from_til = get_type("CreateFileW", arg_debug=arg_debug)
@@ -8242,7 +9346,10 @@ def _test_get_type_and_parse_decl(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_import_h_file(arg_debug: bool = False) -> bool:
-    ''' Tests: import_h_file() (ida_typeinf.idc_parse_types()) and get_type() on the new struct. The struct is deleted afterwards. '''
+    ''' Tests: import_h_file() (ida_typeinf.idc_parse_types()) and get_type() on the new struct. The struct is deleted afterwards.
+
+    @return True if all checks are OK, False otherwise
+    '''
     import tempfile
     l_struct_name = "community_base_test_struct"
     l_folder = "community_base_test.h" # import_h_file() names the folder after the header file
@@ -8279,7 +9386,10 @@ def _test_import_h_file(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_export_h_file_and_file_generate(arg_debug: bool = False) -> bool:
-    ''' Tests: export_h_file() (ida_typeinf.print_decls()) and file_generate() (ida_fpro.qfile_t + ida_loader.gen_file()) '''
+    ''' Tests: export_h_file() (ida_typeinf.print_decls()) and file_generate() (ida_fpro.qfile_t + ida_loader.gen_file())
+
+    @return True if all checks are OK, False otherwise
+    '''
     import tempfile
     res = True
     with tempfile.TemporaryDirectory() as l_temp_dir:
@@ -8299,7 +9409,10 @@ def _test_export_h_file_and_file_generate(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_misc_wrappers(arg_debug: bool = False) -> bool:
-    ''' Tests: wrappers around IDA APIs (and ctypes calls into ida.dll) that have changed between IDA versions '''
+    ''' Tests: wrappers around IDA APIs (and ctypes calls into ida.dll) that have changed between IDA versions
+
+    @return True if all checks are OK, False otherwise
+    '''
     res = True
     l_size_str = _pretty_print_size(1231231332) # ctypes --> ida.dll pretty_print_size()
     res &= _test_check("_pretty_print_size(1231231332)", l_size_str is not None and len(l_size_str) > 0 and l_size_str[0].isdigit(), l_size_str, arg_debug)
@@ -8332,7 +9445,10 @@ def _test_misc_wrappers(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_strings_and_xrefs(arg_debug: bool = False) -> bool:
-    ''' Tests: strings() (idautils.Strings), string() with a StringItem and xrefs_to() on an imported function '''
+    ''' Tests: strings() (idautils.Strings), string() with a StringItem and xrefs_to() on an imported function
+
+    @return True if all checks are OK, False otherwise
+    '''
     res = True
     l_strings = strings(arg_only_first=10, arg_debug=arg_debug)
     res &= _test_check("strings() is not empty", len(l_strings) > 0, len(l_strings), arg_debug)
@@ -8368,7 +9484,10 @@ def _test_strings_and_xrefs(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_decompiler_helpers(arg_debug: bool = False) -> bool:
-    ''' Tests: function_prototype(), decompiler_line(), decompiler_variable(), function_calling_convention() on the entry point '''
+    ''' Tests: function_prototype(), decompiler_line(), decompiler_variable(), function_calling_convention() on the entry point
+
+    @return True if all checks are OK, False otherwise
+    '''
     if not _ida_hexrays.init_hexrays_plugin():
         log_print("No decompiler, skipping _test_decompiler_helpers", arg_type="WARNING")
         return True
@@ -8395,7 +9514,10 @@ def _test_decompiler_helpers(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_instruction_properties_x64(arg_debug: bool = False) -> bool:
-    ''' Tests: insn_t.is_call / is_ret / is_jmp / is_jcc / operands_as_dict on xmm registers. Needs a running 64-bit process. '''
+    ''' Tests: insn_t.is_call / is_ret / is_jmp / is_jcc / operands_as_dict on xmm registers. Needs a running 64-bit process.
+
+    @return True if all checks are OK, False otherwise
+    '''
     if input_file.bits != 64:
         log_print("_test_instruction_properties_x64 only works on 64-bit files, skipping", arg_type="WARNING")
         return True
@@ -8429,7 +9551,10 @@ def _test_instruction_properties_x64(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_make_data_and_set_type(arg_debug: bool = False) -> bool:
-    ''' Tests: make_data() with a type from the data carousel and with a C type, set_type() + get_type() on an address. Uses the scratch memory. '''
+    ''' Tests: make_data() with a type from the data carousel and with a C type, set_type() + get_type() on an address. Uses the scratch memory.
+
+    @return True if all checks are OK, False otherwise
+    '''
     l_memory = _test_scratch_memory(arg_debug=arg_debug)
     if l_memory is None:
         return False
@@ -8451,7 +9576,10 @@ def _test_make_data_and_set_type(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_bytes_smart_delete(arg_debug: bool = False) -> bool:
-    ''' Tests: bytes_smart_delete() (the Del hotkey): code --> NOP, NOP --> 0x00. Uses the scratch memory. '''
+    ''' Tests: bytes_smart_delete() (the Del hotkey): code --> NOP, NOP --> 0x00. Uses the scratch memory.
+
+    @return True if all checks are OK, False otherwise
+    '''
     if _ida_idp.ph_get_id() != _ida_idp.PLFM_386:
         log_print("_test_bytes_smart_delete only works on x86/x64, skipping", arg_type="WARNING")
         return True
@@ -8470,7 +9598,10 @@ def _test_bytes_smart_delete(arg_debug: bool = False) -> bool:
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_debugger_registers_modules_breakpoints(arg_debug: bool = False) -> bool:
-    ''' Tests: registers.<name>, eval_expression("<register>"), module(), modules() and adding/removing a breakpoint. Needs a suspended process. '''
+    ''' Tests: registers.<name>, eval_expression("<register>"), module(), modules() and adding/removing a breakpoint. Needs a suspended process.
+
+    @return True if all checks are OK, False otherwise
+    '''
     if not process_is_suspended():
         log_print("The process must be suspended for _test_debugger_registers_modules_breakpoints", arg_type="ERROR")
         return False
@@ -8502,6 +9633,276 @@ def _test_debugger_registers_modules_breakpoints(arg_debug: bool = False) -> boo
     return res
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_eval_expression_arithmetic(arg_debug: bool = False) -> bool:
+    ''' Tests: the arithmetic in eval_expression() (signs, precedence and parentheses used to give wrong answers) and address() with a sign
+
+    @return True if all checks are OK, False otherwise
+    '''
+    l_entry_point: int = input_file.entry_point
+    l_expected_results: Dict[str, Optional[int]] = {
+        "-5+3": -2, "-5-3": -8, "10-2-3": 5, "2-(-3)": 5, "(0x10 + 0x20) * 2": 0x60, "0x10*2+1": 33, "2*(3+4)": 14, " 11 ": 11, "22.": 22,
+        "-7 / 2": -3, "-7 % 3": -1, "1 << 4 | 3": 19, "~0 & 0xFF": 0xFF, "1 +": 1, "5 / 0": None, "1 << 99999999": None, "()": None, "": None,
+        f"0x{l_entry_point:x} + 0x10": l_entry_point + 0x10, f"(0x{l_entry_point:x} - 4) + 2": l_entry_point - 2}
+
+    res = True
+    for l_expression, l_expected in l_expected_results.items():
+        l_got: Optional[int] = eval_expression(l_expression, arg_supress_error=True, arg_debug=arg_debug)
+        res &= _test_check(f"eval_expression('{l_expression}') == {l_expected}", l_got == l_expected, l_got, arg_debug)
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_strings_are_not_executed(arg_debug: bool = False) -> bool:
+    ''' Tests: SECURITY, a text that is sent to eval_expression(), address(), get_type(), ... must never be executed as IDC code. The text can come from the file we are analyzing.
+        The IDC code in this test only creates an empty file in the temp directory.
+
+    @return True if all checks are OK, False otherwise
+    '''
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="community_base_") as l_temp_dir:
+        l_marker_file: str = _os.path.join(l_temp_dir, "executed.txt")
+        l_idc_code: str = 'fclose(fopen("' + l_marker_file.replace("\\", "/") + '", "w"))'
+        for l_function in (eval_expression, address, get_type, function, name):
+            l_function(l_idc_code, arg_debug=arg_debug)
+        res = _test_check("No IDC code was executed", not _os.path.exists(l_marker_file), l_idc_code, arg_debug)
+
+        _ida_expr.eval_idc_expr(_ida_expr.idc_value_t(), _ida_idaapi.BADADDR, l_idc_code) # If the code does not work when we do run it, then the check above is worth nothing
+        res &= _test_check("The IDC code in the test works", _os.path.exists(l_marker_file), l_idc_code, arg_debug)
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_find_urls(arg_debug: bool = False) -> bool:
+    ''' Tests: _find_urls(), used by open_url(). Some texts used to take minutes (exponential regexp)
+
+    @return True if all checks are OK, False otherwise
+    '''
+    l_text: str = "See www.example.com/a, and (https://a.example/b). <https://en.wikipedia.org/wiki/NOP_(code)> [link](https://c.example/d) github.com/x/y http:// C:/windows/calc.exe"
+    l_expected: List[str] = ["https://www.example.com/a", "https://a.example/b", "https://en.wikipedia.org/wiki/NOP_(code)", "https://c.example/d", "https://github.com/x/y"]
+    l_urls: List[str] = _find_urls(l_text)
+    res = _test_check("All URLs are found", l_urls == l_expected, l_urls, arg_debug)
+
+    l_start_time: float = _time.perf_counter()
+    for l_evil_text in ("http://a(" + "b" * 1000 + "!", "a." * 5000, "http://a" + ")" * 5000):
+        _find_urls(l_evil_text)
+    l_seconds: float = _time.perf_counter() - l_start_time
+    res &= _test_check("Evil texts are fast", l_seconds < 5, l_seconds, arg_debug) # Normally less than 0.2 seconds
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_bookmarks(arg_debug: bool = False) -> bool:
+    ''' Tests: bookmark() and bookmarks(). When all slots were used, the last bookmark was overwritten and deleting could delete the wrong bookmark.
+        The bookmarks that are in the IDB before the test are not touched.
+
+    @return True if all checks are OK, False otherwise
+    '''
+    l_bookmarks_before: List[Tuple[int, str]] = bookmarks() or []
+    l_used_addresses: Set[int] = {l_bookmark[0] for l_bookmark in l_bookmarks_before}
+    l_ea: int = input_file.min_ea
+    l_new_addresses: List[int] = [l_address for l_address in range(l_ea, l_ea + 2 * _G_MAX_BOOKMARKS) if l_address not in l_used_addresses]
+    res = True
+    try:
+        l_first: int = l_new_addresses.pop()
+        l_got: List[Optional[str]] = [bookmark(l_first), bookmark(l_first, "one"), bookmark(l_first), bookmark(l_first, "two"), bookmark(l_first, ""), bookmark(l_first)]
+        res &= _test_check("read, create, read, change, delete, read", l_got == ["", "one", "one", "two", "", ""], l_got, arg_debug)
+
+        for l_slot in range(len(l_bookmarks_before), _G_MAX_BOOKMARKS): # Not with bookmark(), that needs 1024 * 1024 / 2 calls to find the slots
+            log_print(f"Filling slot {l_slot}", arg_debug)
+            _ida_idc.mark_position(l_new_addresses.pop(), 0, 0, 0, l_slot, f"slot {l_slot}")
+        l_bookmarks_full: List[Tuple[int, str]] = bookmarks() or []
+        res &= _test_check("All slots are used", len(l_bookmarks_full) == _G_MAX_BOOKMARKS, len(l_bookmarks_full), arg_debug)
+        log_print("The next line in the log should be an ERROR about bookmark slots, that is a part of the test", arg_type="INFO")
+        res &= _test_check("No room for a new bookmark", bookmark(l_first, "one too many") is None, None, arg_debug)
+        res &= _test_check("Delete a bookmark that does not exist", bookmark(l_first, "") == "", None, arg_debug)
+        res &= _test_check("No bookmark was changed", bookmarks() == l_bookmarks_full, None, arg_debug)
+    finally:
+        for l_slot in range(_G_MAX_BOOKMARKS - 1, len(l_bookmarks_before) - 1, -1): # From the end, IDA moves the bookmarks after the deleted one
+            log_print(f"Emptying slot {l_slot}", arg_debug)
+            if _ida_idc.get_marked_pos(l_slot) != _ida_idaapi.BADADDR:
+                _ida_idc.mark_position(_ida_idc.get_marked_pos(l_slot), 0, 0, 0, l_slot, "")
+    res &= _test_check("The bookmarks are restored", bookmarks() == l_bookmarks_before, None, arg_debug)
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_decompiler_comment_keeps_orphans(arg_debug: bool = False) -> bool:
+    ''' Tests: comment() in the decompiler when the function has an orphan comment (a comment that the decompiler can't show). It used to delete the orphan comments the user had written.
+        Uses a function without decompiler comments and deletes the test comments afterwards.
+
+    @return True if all checks are OK, False otherwise
+    '''
+    def _user_comments(arg_function_ea: int) -> List[Tuple[int, str]]:
+        ''' All decompiler comments that are saved in the IDB for the function, also the orphans
+
+        @param arg_function_ea The start of the function
+        @return List of (address, comment), sorted
+        '''
+        l_comments = _ida_hexrays.restore_user_cmts(arg_function_ea)
+        if l_comments is None: return []
+        l_list: List[Tuple[int, str]] = sorted((l_location.ea, str(l_comment)) for l_location, l_comment in l_comments.items())
+        _ida_hexrays.user_cmts_free(l_comments)
+        return l_list
+
+    for l_function_ea in functions(arg_allow_library_functions=False):
+        log_print(f"Trying function 0x{l_function_ea:x}", arg_debug)
+        l_cfunc = decompile(l_function_ea, arg_debug=arg_debug)
+        if l_cfunc is None or l_cfunc.body.cblock is None or _user_comments(l_function_ea): continue
+        l_statements: List[int] = [l_statement.ea for l_statement in l_cfunc.body.cblock if l_statement.ea != _ida_idaapi.BADADDR]
+        if len(l_statements) > 2 and not _ida_bytes.get_cmt(l_statements[1], False) and l_statements[0] + 1 not in l_cfunc.eamap: break # In the middle of an instruction --> the decompiler can't show that comment
+    else:
+        log_print("Could not find any function to test on", arg_type="ERROR")
+        return False
+
+    l_orphan: Tuple[int, str] = (l_statements[0] + 1, "users orphan comment")
+    l_tree_location = _ida_hexrays.treeloc_t()
+    l_tree_location.ea = l_orphan[0]
+    l_tree_location.itp = _ida_hexrays.ITP_SEMI
+    try:
+        l_cfunc.set_user_cmt(l_tree_location, l_orphan[1])
+        l_cfunc.save_user_cmts()
+        l_got = comment(l_statements[1], "test comment", arg_add_source=False, arg_debug=arg_debug)
+        res = _test_check("The comment is set", l_got == "test comment; test comment", l_got, arg_debug) # One in the decompiler and one in the disassembly
+        res &= _test_check("The users comment is still there", l_orphan in _user_comments(l_function_ea), _user_comments(l_function_ea), arg_debug)
+        comment(l_statements[1], "", arg_debug=arg_debug)
+        res &= _test_check("Only our comment is deleted", _user_comments(l_function_ea) == [l_orphan], _user_comments(l_function_ea), arg_debug)
+    finally:
+        _ida_bytes.set_cmt(l_statements[1], "", False)
+        _comment_set_decompiler(l_statements[1], "", arg_debug=arg_debug)
+        l_cfunc = decompile(l_function_ea, arg_force_fresh_decompilation=True, arg_debug=arg_debug)
+        if l_cfunc is not None: # comment() can't reach the orphan since there is no line in the pseudocode for it
+            l_cfunc.set_user_cmt(l_tree_location, "")
+            l_cfunc.save_user_cmts()
+    res &= _test_check("Everything is restored", not _user_comments(l_function_ea), _user_comments(l_function_ea), arg_debug)
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_invalid_lengths_and_text(arg_debug: bool = False) -> bool:
+    ''' Tests: read_bytes(), write_bytes(), bytes_smart_delete(), dump_to_disk() and hex_dump() with arguments that are not valid. They used to raise an exception or say that everything was OK.
+        Nothing is written to the IDB. The ERROR lines in the log are a part of the test.
+
+    @return True if all checks are OK, False otherwise
+    '''
+    l_ea: int = input_file.entry_point
+    l_bytes_before: Optional[bytes] = read_bytes(l_ea, 0x10, arg_debug=arg_debug)
+    res = _test_check("read_bytes() with a negative length", read_bytes(l_ea, -5, arg_debug=arg_debug) is None, None, arg_debug)
+    res &= _test_check("write_bytes() with text that is not hex", not write_bytes(l_ea, "zz", arg_debug=arg_debug), None, arg_debug)
+    res &= _test_check("bytes_smart_delete() with a negative length", bytes_smart_delete(l_ea, -1, arg_debug=arg_debug) is None, None, arg_debug)
+    res &= _test_check("dump_to_disk() with a negative length", dump_to_disk(l_ea, -5, "|clipboard|", arg_debug=arg_debug) is None, None, arg_debug)
+    hex_dump(l_ea, 0x10, arg_width=0, arg_debug=arg_debug)
+    hex_dump(b"abc", -1, arg_debug=arg_debug)
+    res &= _test_check("Nothing is changed", read_bytes(l_ea, 0x10, arg_debug=arg_debug) == l_bytes_before, None, arg_debug)
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_search_range_and_encoding(arg_debug: bool = False) -> bool:
+    ''' Tests: search_binary() and search_text() with a range that ends at the end of the last segment, a range that is not valid (used to search the whole file) and with an encoding
+
+    @return True if all checks are OK, False otherwise
+    '''
+    l_last_segment: _ida_segment.segment_t = segments()[-1]
+    l_to_segment = search_binary("00", arg_min_ea=l_last_segment.start_ea, arg_max_ea=l_last_segment, arg_debug=arg_debug)
+    l_to_end_ea = search_binary("00", arg_min_ea=l_last_segment.start_ea, arg_max_ea=l_last_segment.end_ea, arg_debug=arg_debug)
+    res = _test_check("segment_t and end_ea is the same range", l_to_segment is not None and l_to_segment == l_to_end_ea, l_to_end_ea, arg_debug)
+    log_print("The next 3 ERROR lines (or more) in the log are a part of the test", arg_type="INFO")
+    res &= _test_check("search_binary() to an invalid address", search_binary("00", arg_max_ea=_ida_idaapi.BADADDR - 0x1000, arg_debug=arg_debug) is None, None, arg_debug)
+    res &= _test_check("search_text() from an invalid address", search_text("push", arg_start_ea="there_is_no_label_with_this_name", arg_debug=arg_debug) is None, None, arg_debug)
+
+    l_code_segment = segment(input_file.entry_point, arg_debug=arg_debug)
+    l_search_from: Optional[int] = l_code_segment.end_ea - 1 if debugger_is_active() and l_code_segment is not None else None # None --> the end of the last DLL when we are debugging, that is very slow
+    l_hits: List[int] = search_text("call", arg_start_ea=l_search_from, arg_search_direction_down=False, arg_max_hits=3, arg_debug=arg_debug) or []
+    res &= _test_check("search_text() upwards", len(l_hits) == 3 and l_hits == sorted(l_hits, reverse=True), l_hits, arg_debug)
+
+    l_number_of_encodings: int = _ida_nalt.get_encoding_qty()
+    l_wide_string_ea: int = _ida_idaapi.BADADDR
+    l_wide_string: str = ""
+    for l_segment in segments(): # Not strings(), it takes more than 30 seconds when we are debugging since it reads the strings in all DLLs
+        if l_segment.flags & _ida_segment.SFL_DEBUG or l_wide_string: continue
+        for l_head in _idautils.Heads(l_segment.start_ea, l_segment.end_ea):
+            log_print(f"Looking for a UTF-16 string at 0x{l_head:x}", False) # Only checks if the user wants to abort
+            if not _ida_bytes.is_strlit(_ida_bytes.get_flags(l_head)) or _ida_nalt.get_str_type_code(_ida_nalt.get_str_type(l_head)) != _ida_nalt.STRTYPE_C_16: continue
+            l_text: str = string(l_head, arg_debug=arg_debug) or ""
+            if len(l_text) > 5 and l_text.isalnum():
+                l_wide_string_ea, l_wide_string = l_head, l_text
+                break
+    if not l_wide_string: return _test_check("There is a UTF-16 string to search for", False, None, arg_debug)
+    for l_encoding in ("utf-16", "UTF-16LE"):
+        l_wide_hits = search_binary(f'"{l_wide_string}"', arg_min_ea=l_wide_string_ea, arg_strlits_encoding=l_encoding, arg_debug=arg_debug)
+        res &= _test_check(f"search_binary('{l_wide_string}') with {l_encoding}", l_wide_hits == [l_wide_string_ea], l_wide_hits, arg_debug)
+    res &= _test_check("The encodings in the IDB are not changed", _ida_nalt.get_encoding_qty() == l_number_of_encodings, _ida_nalt.get_encoding_qty(), arg_debug)
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_operand_registers_x64(arg_debug: bool = False) -> bool:
+    ''' Tests: ida_ua.op_t.is_reg() and .register on code from the input file. is_reg(0) used to be True for an immediate value and [rsp+..] could give the register "esp" or "sp"
+
+    @return True if all checks are OK, False otherwise
+    '''
+    if input_file.processor != "metapc" or input_file.bits != 64: return _test_check("The input file is x64", False, input_file.processor, arg_debug)
+
+    l_checked: Dict[str, int] = {"immediate": 0, "register": 0, "address": 0}
+    res = True
+    for l_function_ea in functions()[:50]:
+        for l_ea in _idautils.FuncItems(l_function_ea):
+            log_print(f"Instruction at 0x{l_ea:x}", arg_debug)
+            l_instruction = instruction(l_ea, arg_debug=arg_debug)
+            if l_instruction is None: continue
+            for l_operand in l_instruction.ops:
+                l_kind: str = {_ida_ua.o_imm: "immediate", _ida_ua.o_reg: "register", _ida_ua.o_displ: "address"}.get(l_operand.type, "")
+                if not l_kind or (l_kind == "register" and l_operand.reg > 7): continue # Only the general registers
+                l_checked[l_kind] += 1
+                l_register = l_operand.register
+                if l_kind == "immediate":
+                    l_ok: bool = not l_operand.is_reg(0) and l_register is None
+                elif l_kind == "register":
+                    l_ok = l_operand.is_reg(l_operand.reg) and l_register is not None and l_operand.is_reg(l_register)
+                else:
+                    l_ok = not l_operand.is_reg(l_operand.reg) and l_register is not None and l_register.size == 8 # An address is always 64 bits, also when we read 1 byte from it
+                if not l_ok: res &= _test_check(f"The {l_kind} operand {l_operand.n} at 0x{l_ea:x}", l_ok, str(l_register), arg_debug)
+    return res and _test_check("All kinds of operands are tested", all(l_checked.values()), l_checked, arg_debug)
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
+def _test_decompiler_objects_lifetime(arg_debug: bool = False) -> bool:
+    ''' Tests: The result from decompiler_calls() and decompiler_variable() can be used after the decompiler has thrown away the function (they used to point to freed memory)
+
+    @return True if all checks are OK, False otherwise
+    '''
+    l_function_eas: List[int] = []
+    for l_function_ea in functions(arg_allow_library_functions=False):
+        log_print(f"Checking the size of function 0x{l_function_ea:x}", arg_debug)
+        l_function = function(l_function_ea, arg_debug=arg_debug)
+        if l_function is not None and 0x200 < l_function.size() < 0x1000: l_function_eas.append(l_function_ea) # Large enough to have many calls and variables, small enough to be fast
+        if len(l_function_eas) == 8: break
+    if len(l_function_eas) < 2: return _test_check("There are functions to test on", False, len(l_function_eas), arg_debug)
+
+    def _free_and_reuse_memory() -> None:
+        ''' Throws away all decompiled functions and decompiles other functions so the memory is used again '''
+        decompiler_clear_cached_cfuncs()
+        for l_other_function_ea in functions()[:40]:
+            decompile(l_other_function_ea, arg_debug=arg_debug)
+
+    def _describe_calls(arg_calls: List[_ida_hexrays.cexpr_t]) -> List[Tuple[int, str, int]]:
+        ''' Reads the calls and the called expressions, that are in the memory of the decompiled function
+
+        @param arg_calls The result from decompiler_calls()
+        @return List of (address of the call, type of the called expression, address of the called function)
+        '''
+        return [(l_call.ea, l_call.x.opname, l_call.x.obj_ea) if l_call.x is not None else (l_call.ea, "<<< freed >>>", 0) for l_call in arg_calls]
+
+    l_calls: List[_ida_hexrays.cexpr_t] = [l_call for l_function_ea in l_function_eas for l_call in decompiler_calls(l_function_ea, arg_debug=arg_debug) or []]
+    l_calls_before: List[Tuple[int, str, int]] = _describe_calls(l_calls)
+    _free_and_reuse_memory()
+    res = _test_check("decompiler_calls()", len(l_calls) > 0 and _describe_calls(l_calls) == l_calls_before, len(l_calls), arg_debug)
+
+    l_variables: List[Tuple[str, Optional[_ida_hexrays.lvar_t]]] = []
+    for l_function_ea in l_function_eas: # More than one, only the last function used to be OK
+        l_cfunc = decompile(l_function_ea, arg_debug=arg_debug)
+        l_names: List[str] = [l_lvar.name for l_lvar in l_cfunc.lvars if l_lvar.name] if l_cfunc is not None else []
+        if l_names: l_variables.append((l_names[0], decompiler_variable(l_function_ea, l_names[0], arg_debug=arg_debug)))
+    l_cfunc = None # The last reference that is not in l_variables
+    _free_and_reuse_memory()
+    l_names_after: List[Tuple[str, str]] = [(l_name, l_variable.name if l_variable is not None else "") for l_name, l_variable in l_variables]
+    res &= _test_check("decompiler_variable()", len(l_variables) > 1 and all(l_before == l_after for l_before, l_after in l_names_after), str(l_names_after), arg_debug)
+    return res
+
+@validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _test_all(arg_slow_mode: bool = False, arg_coverage: bool = False, arg_debug: bool = False) -> bool:
     ''' Tests all tests we have so far. This is NOT complete and needs to be extended.
     Every time I have to fix something in an update, I add a test for that.
@@ -8514,11 +9915,15 @@ def _test_all(arg_slow_mode: bool = False, arg_coverage: bool = False, arg_debug
     3. Set at breakpoint at the WinMain
     4. Start the debugger and when RIP is on WinMain
     5. Run these tests
+
+    @param arg_slow_mode Set to True to log the name of every test before it runs and wait 1 second after it, so you can see which test crashes IDA. The same tests are run
+    @param arg_coverage Set to True to measure what code the tests run and open a report in the web browser. Needs the package coverage
+    @return True if all tests that could run are OK, otherwise False
     '''
     if arg_coverage:
         import coverage
+        import webbrowser
     import tempfile
-    import time
 
     log_print("To make the tests work, you need to be on Windows, open notepad.exe and set at breakpoint at the start, start the debugger and when RIP is on WinMain. Then run these tests.", arg_type="INFO")
 
@@ -8526,8 +9931,8 @@ def _test_all(arg_slow_mode: bool = False, arg_coverage: bool = False, arg_debug
         l_this_file = _os.path.abspath(__file__)
         l_report_dir = _os.path.join(tempfile.gettempdir(), "coverage_community_base")
         _os.makedirs(l_report_dir, exist_ok=True)
-        cov = coverage.Coverage(include=[l_this_file], data_file=l_report_dir + "/coverage.dat")
-        cov.start()
+        l_cov = coverage.Coverage(include=[l_this_file], data_file=l_report_dir + "/coverage.dat")
+        l_cov.start()
 
     l_test_functions = {'_test_appcall_on_Windows': _test_appcall_on_Windows,
                         '_test_mem_alloc_write_read': _test_mem_alloc_write_read,
@@ -8581,7 +9986,16 @@ def _test_all(arg_slow_mode: bool = False, arg_coverage: bool = False, arg_debug
                         '_test_instruction_properties_x64': _test_instruction_properties_x64,
                         '_test_make_data_and_set_type': _test_make_data_and_set_type,
                         '_test_bytes_smart_delete': _test_bytes_smart_delete,
-                        '_test_debugger_registers_modules_breakpoints': _test_debugger_registers_modules_breakpoints
+                        '_test_debugger_registers_modules_breakpoints': _test_debugger_registers_modules_breakpoints,
+                        '_test_eval_expression_arithmetic': _test_eval_expression_arithmetic,
+                        '_test_strings_are_not_executed': _test_strings_are_not_executed,
+                        '_test_find_urls': _test_find_urls,
+                        '_test_bookmarks': _test_bookmarks,
+                        '_test_decompiler_comment_keeps_orphans': _test_decompiler_comment_keeps_orphans,
+                        '_test_invalid_lengths_and_text': _test_invalid_lengths_and_text,
+                        '_test_search_range_and_encoding': _test_search_range_and_encoding,
+                        '_test_operand_registers_x64': _test_operand_registers_x64,
+                        '_test_decompiler_objects_lifetime': _test_decompiler_objects_lifetime
                         }
 
     # These tests need a debugged process (notepad.exe stopped at WinMain) or IDA's GUI. When that is missing they are SKIPPED (a WARNING), not failed,
@@ -8620,7 +10034,7 @@ def _test_all(arg_slow_mode: bool = False, arg_coverage: bool = False, arg_debug
             for l_handler in _g_logger.handlers:
                 l_handler.flush()
 
-            time.sleep(1) # Give time to read which test just ran before moving on
+            _time.sleep(1) # Give time to read which test just ran before moving on
 
     log_print("\n-----------------------------------\n"
                 "----------  Test results ----------\n"
@@ -8633,7 +10047,7 @@ def _test_all(arg_slow_mode: bool = False, arg_coverage: bool = False, arg_debug
     log_print(f"Fast execution (no validation): {_G_FAST_EXECUTION}", arg_type="WARNING" if _G_FAST_EXECUTION else "INFO") # The tests do not check the types when this is on
     log_print(f"OS: {_platform.uname().system} {_platform.uname().version} {_platform.uname().machine}", arg_type="INFO")
     log_print(f"Timestamp: {_timestamped_line('').strip()}", arg_type="INFO")
-    
+
     for l_test_name, l_result in l_test_result.items():
         if l_result:
             log_print(f"{l_test_name}: {l_result}", arg_type="INFO")
@@ -8650,10 +10064,12 @@ def _test_all(arg_slow_mode: bool = False, arg_coverage: bool = False, arg_debug
         log_print(f"Some tests failed!{l_skipped_text}", arg_type="ERROR")
 
     if arg_coverage:
-        cov.stop()
-        cov.save()
-        cov.html_report(directory=l_report_dir)
-        _os.system(f"start {l_report_dir}/index.html") # TODO: During debugging, I dont want a new window popping up
+        l_cov.stop()
+        l_cov.save()
+        l_cov.html_report(directory=l_report_dir)
+        l_report_file: str = _os.path.join(l_report_dir, "index.html")
+        log_print(f"Coverage report: {l_report_file}", arg_type="INFO")
+        webbrowser.open("file:///" + l_report_file.replace("\\", "/")) # TODO: During debugging, I dont want a new window popping up
 
     return res
 
@@ -8672,6 +10088,12 @@ def _export_names_and_types(arg_save_to_file: str = "",
 
     TODO: WARNING! This function is "working" but is very slow and I am not happy with how it works right now, consider it experimental
     EXPERIMENTAL
+
+    @param arg_save_to_file The path to the new file (JSON), empty string --> input_file.idb_path + ".export_names_and_functions.json"
+    @param arg_allow_library_functions Set to False to skip library functions. Only used if arg_list_of_functions is empty
+    @param arg_list_of_functions The functions to export, None --> all functions
+    @param arg_full_export Set to True to also export the demangled name, prototype, type, comment and RVA. This is VERY slow
+    @return The same data as in the file: Dict[address: str, Dict[name of the field: str, value: str]]
     '''
     res = {}
     if not arg_save_to_file:
@@ -8682,24 +10104,24 @@ def _export_names_and_types(arg_save_to_file: str = "",
         arg_list_of_functions = functions(arg_allow_library_functions=arg_allow_library_functions, arg_debug=arg_debug)
 
     l_counter = 0
-    for func_start_address in arg_list_of_functions:
-        func: Optional[_ida_funcs.func_t] = function(func_start_address)
-        if func is None:
+    for l_func_start_address in arg_list_of_functions:
+        l_func: Optional[_ida_funcs.func_t] = function(l_func_start_address)
+        if l_func is None:
             log_print("function(func) failed", arg_type="ERROR")
             continue
         l_counter += 1
         l_data_to_export: Dict[str, str] = {}
-        l_data_to_export["name"] = name(func, arg_demangle_name=False) or f"sub_{func.start_ea:X}"
+        l_data_to_export["name"] = name(l_func, arg_demangle_name=False) or f"sub_{l_func.start_ea:X}"
         if arg_full_export: # OBS! This is VERY SLOW
-            l_data_to_export["demangled_name"] = name(func, arg_demangle_name=True) or f"sub_{func.start_ea:X}"
-            l_data_to_export["prototype"] = function_prototype(func.start_ea, arg_allow_comments=False, arg_debug=arg_debug)
+            l_data_to_export["demangled_name"] = name(l_func, arg_demangle_name=True) or f"sub_{l_func.start_ea:X}"
+            l_data_to_export["prototype"] = function_prototype(l_func.start_ea, arg_allow_comments=False, arg_debug=arg_debug)
             _t = _ida_typeinf.tinfo_t()
-            _ida_hexrays.get_type(func.start_ea, _t, 0)
+            _ida_hexrays.get_type(l_func.start_ea, _t, 0)
             l_data_to_export["type"] = str(_t)
-            l_data_to_export["comment"] = comment(func.start_ea) or ""
-            l_data_to_export["rva"] = f"0x{rva(func.start_ea):x}"
+            l_data_to_export["comment"] = comment(l_func.start_ea) or ""
+            l_data_to_export["rva"] = f"0x{rva(l_func.start_ea):x}"
 
-        res[f"0x{func.start_ea:x}"] = l_data_to_export
+        res[f"0x{l_func.start_ea:x}"] = l_data_to_export
 
         if l_counter % 100 == 0: # TODO: During debugging, its nice to see the progress and get an idea on how long time it will take
             log_print(f"l_counter = {l_counter}")
@@ -8713,7 +10135,11 @@ def _export_names_and_types(arg_save_to_file: str = "",
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
 def _ignore_cast(arg_expr: _ida_hexrays.cexpr_t) -> _ida_hexrays.cexpr_t:
-    ''' Helper function for (<type>)variable_name in the decompiler '''
+    ''' Helper function for (<type>)variable_name in the decompiler
+
+    @param arg_expr The expression
+    @return The expression without the cast
+    '''
     return arg_expr.first_operand if arg_expr.opname == 'cast' else arg_expr
 
 @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
@@ -8722,35 +10148,40 @@ def _errors_find_type_errors(arg_ea: EvaluateType,
                             arg_debug: bool = False) -> Optional[bool]:
     ''' Find type errors such as <int> - <ptr> and in the future: <ptr> + <ptr>
     EXPERIMENTAL
+
+    @param arg_ea Any address in the function or the name of the function, see EvaluateType
+    @param arg_force_fresh_decompilation Set to True to throw away the cached decompilation and decompile the function again
+    @return True if there is an error (it's written to the log), False if not. None if the function could not be decompiled
     '''
 
     l_cfunc = decompile(arg_ea, arg_force_fresh_decompilation=arg_force_fresh_decompilation, arg_debug=arg_debug)
     if not l_cfunc:
         return None
 
-    for _t in l_cfunc.treeitems:
-        _t = _ida_hexrays.citem_to_specific_type(_t)
+    for l_item in l_cfunc.treeitems:
+        log_print(f"tree item at 0x{l_item.ea:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
+        l_item = _ida_hexrays.citem_to_specific_type(l_item)
 
-        if _t.opname == 'sub': # checking for <int> - <ptr>
-            left = _ignore_cast(_t.first_operand)
-            right = _ignore_cast(_t.second_operand)
+        if l_item.opname == 'sub': # checking for <int> - <ptr>
+            l_left = _ignore_cast(l_item.first_operand)
+            l_right = _ignore_cast(l_item.second_operand)
 
-            if left.opname == 'var':
-                left_type = left.variable.getv().type()
-                if left_type.is_int():
-                    if right.opname == 'var':
-                        right_type = right.variable.getv().type()
-                        if right_type.is_ptr():
-                            log_print(f'Found invalid types at "{_t}" where {left} is int and {right} is ptr', arg_type="WARNING")
+            if l_left.opname == 'var':
+                l_left_type = l_left.variable.getv().type()
+                if l_left_type.is_int():
+                    if l_right.opname == 'var':
+                        l_right_type = l_right.variable.getv().type()
+                        if l_right_type.is_ptr():
+                            log_print(f'Found invalid types at "{l_item}" where {l_left} is int and {l_right} is ptr', arg_type="WARNING")
                             return True
-        elif _t.opname == 'eq': # Checking for a <ptr> == <integer value> which is very rare
-            left = _ignore_cast(_t.first_operand)
-            right = _ignore_cast(_t.second_operand)
-            if left.opname == 'var':
-                left_type = left.variable.getv().type()
-                if left_type.is_ptr():
-                    if right.opname == 'num':
-                        log_print(f'WARNING! Found possible invalid types at "{_t}" where {left} is ptr and {right} is num')
+        elif l_item.opname == 'eq': # Checking for a <ptr> == <integer value> which is very rare
+            l_left = _ignore_cast(l_item.first_operand)
+            l_right = _ignore_cast(l_item.second_operand)
+            if l_left.opname == 'var':
+                l_left_type = l_left.variable.getv().type()
+                if l_left_type.is_ptr():
+                    if l_right.opname == 'num':
+                        log_print(f'WARNING! Found possible invalid types at "{l_item}" where {l_left} is ptr and {l_right} is num')
                         return True
     return False
 
@@ -8761,6 +10192,9 @@ def _comment_copy_from_disassembly_to_decompiler(arg_function: EvaluateType,  ar
     WARNING! If there are multiple comments on different addresses in the assembly that turns into the same line in the decompiler, then only the last comment will be set.
 
     This code is ThisIsMyAltAccount's contribution (AI generated code) from https://github.com/Harding-Stardust/community_base/issues/5
+
+    @param arg_function Any address in the function or the name of the function, see EvaluateType
+    @return True if everything is OK, False if some comment could not be set
     '''
     l_func = function(arg_function, arg_debug=arg_debug)
     if l_func is None:
@@ -8775,6 +10209,7 @@ def _comment_copy_from_disassembly_to_decompiler(arg_function: EvaluateType,  ar
     l_pending: Dict[int, str] = {}
     l_function_items_iterator = _ida_funcs.func_item_iterator_t(l_func)
     for l_ea in l_function_items_iterator:
+        log_print(f"Looking for a comment at 0x{l_ea:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
         if is_code(l_ea, arg_debug=arg_debug):
             l_repeatable_comment = False
             l_disassembly_comment = _ida_bytes.get_cmt(l_ea, l_repeatable_comment)
@@ -8785,7 +10220,9 @@ def _comment_copy_from_disassembly_to_decompiler(arg_function: EvaluateType,  ar
     if not l_pending:
         return True
 
+    l_tried: Dict[int, _ida_hexrays.treeloc_t] = {} # The address in the disassembly --> where the comment is in the pseudocode
     for l_ea, l_comment in l_pending.items():
+        log_print(f"Setting the comment at 0x{l_ea:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
         l_insn = _ea_to_hexrays_insn(l_ea, arg_cached_cfunc=l_cfunc, arg_debug=arg_debug)
         if l_insn is None or l_insn.is_epilog():
             continue
@@ -8793,6 +10230,7 @@ def _comment_copy_from_disassembly_to_decompiler(arg_function: EvaluateType,  ar
         l_tree_location.ea = l_insn.ea
         l_tree_location.itp = _ida_hexrays.ITP_SEMI
         l_cfunc.set_user_cmt(l_tree_location, l_comment) # type: ignore[union-attr]
+        l_tried[l_ea] = l_tree_location
     l_cfunc.save_user_cmts() # type: ignore[union-attr]
 
     l_cfunc = decompile(l_func.start_ea, arg_force_fresh_decompilation=True)
@@ -8800,33 +10238,23 @@ def _comment_copy_from_disassembly_to_decompiler(arg_function: EvaluateType,  ar
         log_print(f"Decompilation failed for function at 0x{l_func.start_ea:x}", arg_type="ERROR")
         return False
 
-    if not l_cfunc.has_orphan_cmts(): # type: ignore[union-attr]
-        log_print(f"All {len(l_pending)} comment(s) were set correctly with ITP_SEMI in a single pass", arg_type="INFO")
+    # Some comments can be orphans now (ITP_SEMI was not the right tree location for them).
+    # Delete ONLY those and use the slow, exhaustive per-comment method for them, instead of redoing the whole function.
+    # OBS! Not del_orphan_cmts(), that also deletes orphan comments that the user has written
+    l_orphans: List[int] = [l_ea for l_ea, l_tree_location in l_tried.items() if _decompiler_comment_is_orphan(l_cfunc, l_tree_location)]
+    log_print(f"{len(l_tried) - len(l_orphans)} of {len(l_pending)} comment(s) were set with ITP_SEMI in a single pass, {len(l_pending) - len(l_tried)} do not match any line in the decompiler view", arg_type="INFO")
+    if not l_orphans:
         return True
-
-    # Some comments got orphaned (ITP_SEMI was not the right tree location for them).
-    # Drop the orphans and figure out which addresses from l_pending are still missing
-    # their comment, then fall back to the slow, exhaustive per-comment method ONLY for
-    # those, instead of redoing the whole function.
-    l_cfunc.del_orphan_cmts() # type: ignore[union-attr]
+    for l_ea in l_orphans:
+        l_cfunc.set_user_cmt(l_tried[l_ea], "") # type: ignore[union-attr]
     l_cfunc.save_user_cmts() # type: ignore[union-attr]
 
-    l_eas_with_comment_now: Set[int] = set()
-    l_comments_now: _ida_hexrays.user_cmts_t = _ida_hexrays.restore_user_cmts(l_cfunc.entry_ea) # type: ignore[union-attr]
-    if l_comments_now is not None:
-        for l_tree_location in l_comments_now.keys():
-            l_eas_with_comment_now.add(l_tree_location.ea)
-        _ida_hexrays.user_cmts_free(l_comments_now)
-
     l_all_ok = True
-    l_nr_of_fallbacks = 0
-    for l_ea, l_comment in l_pending.items():
-        if l_ea in l_eas_with_comment_now:
-            continue # Already set correctly with ITP_SEMI, no need for the slow path
-        l_nr_of_fallbacks += 1
-        if not _comment_set_decompiler(l_ea, l_comment, arg_cached_cfunc=l_cfunc, arg_debug=arg_debug):
+    for l_ea in l_orphans:
+        log_print(f"Slow method for the comment at 0x{l_ea:x}", arg_debug) # Also checks if the user wants to abort (abort.ida in the clipboard)
+        if not _comment_set_decompiler(l_ea, l_pending[l_ea], arg_debug=arg_debug): # OBS! No cached cfunc, every call decompiles the function again
             l_all_ok = False
-    log_print(f"{l_nr_of_fallbacks} out of {len(l_pending)} comment(s) needed the slow, per-comment fallback", arg_type="INFO")
+    log_print(f"{len(l_orphans)} out of {len(l_pending)} comment(s) needed the slow, per-comment fallback", arg_type="INFO")
 
     return l_all_ok
 
@@ -8866,8 +10294,12 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
         class ActionHandlerDumpToDisk(_ida_kernwin.action_handler_t):
             ''' Handler for dump to disk '''
             @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-            def activate(self, ctx: _ida_kernwin.action_ctx_base_t):
-                ''' This code is run when the hotkey is pressed '''
+            def activate(self, ctx: _ida_kernwin.action_ctx_base_t) -> int:
+                ''' This code is run when the hotkey is pressed
+
+                @param ctx Information about the active window, see ida_kernwin.action_ctx_base_t. (The name ctx is decided by IDA)
+                @return 1 --> refresh all windows
+                '''
                 del ctx # Not used but needed in prototype
                 l_debug: bool = False
                 log_print("ActionHandlerDumpToDisk activate", l_debug)
@@ -8875,8 +10307,12 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
                 return 1
 
             @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-            def update(self, ctx: _ida_kernwin.action_ctx_base_t):
-                ''' This function is called whenever something has changed, and you can tell IDA in here when you want your update() function to be called. '''
+            def update(self, ctx: _ida_kernwin.action_ctx_base_t) -> int:
+                ''' This function is called whenever something has changed, and you can tell IDA in here when you want your update() function to be called.
+
+                @param ctx Information about the active window, see ida_kernwin.action_ctx_base_t. (The name ctx is decided by IDA)
+                @return One of ida_kernwin.AST_*, tells IDA if the hotkey can be used now
+                '''
                 del ctx # Not used but needed in prototype
                 return _ida_kernwin.AST_ENABLE_ALWAYS # This hotkey should be available everywhere
 
@@ -8896,8 +10332,12 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
         class ActionHandlerCopyHexText(_ida_kernwin.action_handler_t):
             ''' Handler for copy hex text '''
             @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-            def activate(self, ctx: _ida_kernwin.action_ctx_base_t):
-                ''' This code is run when the hotkey is pressed '''
+            def activate(self, ctx: _ida_kernwin.action_ctx_base_t) -> int:
+                ''' This code is run when the hotkey is pressed
+
+                @param ctx Information about the active window, see ida_kernwin.action_ctx_base_t. (The name ctx is decided by IDA)
+                @return 1 --> refresh all windows
+                '''
                 del ctx # Not used but needed in prototype
                 l_debug: bool = False
                 log_print("ActionHandlerCopyHexText activate", l_debug)
@@ -8905,8 +10345,12 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
                 return 1
 
             @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-            def update(self, ctx: _ida_kernwin.action_ctx_base_t):
-                ''' This function is called whenever something has changed, and you can tell IDA in here when you want your update() function to be called. '''
+            def update(self, ctx: _ida_kernwin.action_ctx_base_t) -> int:
+                ''' This function is called whenever something has changed, and you can tell IDA in here when you want your update() function to be called.
+
+                @param ctx Information about the active window, see ida_kernwin.action_ctx_base_t. (The name ctx is decided by IDA)
+                @return One of ida_kernwin.AST_*, tells IDA if the hotkey can be used now
+                '''
                 del ctx # Not used but needed in prototype
                 return _ida_kernwin.AST_ENABLE_ALWAYS # This hotkey should be available everywhere
 
@@ -8926,8 +10370,12 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
         class ActionHandlerCopyCurrentAddress(_ida_kernwin.action_handler_t):
             ''' Handler for copy current address '''
             @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-            def activate(self, ctx: _ida_kernwin.action_ctx_base_t):
-                ''' This code is run when the hotkey is pressed '''
+            def activate(self, ctx: _ida_kernwin.action_ctx_base_t) -> int:
+                ''' This code is run when the hotkey is pressed
+
+                @param ctx Information about the active window, see ida_kernwin.action_ctx_base_t. (The name ctx is decided by IDA)
+                @return 1 --> refresh all windows
+                '''
                 del ctx # Not used but needed in prototype
                 l_debug: bool = False
                 log_print("ActionHandlerCopyCurrentAddress activate", l_debug)
@@ -8935,8 +10383,12 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
                 return 1
 
             @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-            def update(self, ctx: _ida_kernwin.action_ctx_base_t):
-                ''' This function is called whenever something has changed, and you can tell IDA in here when you want your update() function to be called. '''
+            def update(self, ctx: _ida_kernwin.action_ctx_base_t) -> int:
+                ''' This function is called whenever something has changed, and you can tell IDA in here when you want your update() function to be called.
+
+                @param ctx Information about the active window, see ida_kernwin.action_ctx_base_t. (The name ctx is decided by IDA)
+                @return One of ida_kernwin.AST_*, tells IDA if the hotkey can be used now
+                '''
                 del ctx # Not used but needed in prototype
                 return _ida_kernwin.AST_ENABLE_ALWAYS # This hotkey should be available everywhere
 
@@ -8956,8 +10408,12 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
         class ActionHandlerSmartDeleteBytes(_ida_kernwin.action_handler_t):
             ''' Handler for smart delete bytes'''
             @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-            def activate(self, ctx: _ida_kernwin.action_ctx_base_t):
-                ''' This code is run when the hotkey is pressed '''
+            def activate(self, ctx: _ida_kernwin.action_ctx_base_t) -> int:
+                ''' This code is run when the hotkey is pressed
+
+                @param ctx Information about the active window, see ida_kernwin.action_ctx_base_t. (The name ctx is decided by IDA)
+                @return 1 --> refresh all windows
+                '''
                 del ctx # Not used but needed in prototype
                 l_debug: bool = False
                 log_print("ActionHandlerSmartDeleteBytes activate", l_debug)
@@ -8969,8 +10425,12 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
                 return 1
 
             @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
-            def update(self, ctx: _ida_kernwin.action_ctx_base_t):
-                ''' This function is called whenever something has changed, and you can tell IDA in here when you want your update() function to be called. '''
+            def update(self, ctx: _ida_kernwin.action_ctx_base_t) -> int:
+                ''' This function is called whenever something has changed, and you can tell IDA in here when you want your update() function to be called.
+
+                @param ctx Information about the active window, see ida_kernwin.action_ctx_base_t. (The name ctx is decided by IDA)
+                @return One of ida_kernwin.AST_*, tells IDA if the hotkey can be used now
+                '''
 
                 if ctx.widget_type in (_ida_kernwin.BWN_PSEUDOCODE, _ida_kernwin.BWN_DISASM):
                     return _ida_kernwin.AST_ENABLE_FOR_WIDGET
@@ -8985,7 +10445,11 @@ class community_base_plugmod_t(_ida_idaapi.plugmod_t):
 
     @validate_call(config={"arbitrary_types_allowed": True, "strict": True, "validate_return": True})
     def run(self, arg_user_argument: int) -> int:
-        ''' Called when the user runs the plugin from the menu. Does nothing, the hotkeys are registered in __init__() '''
+        ''' Called when the user runs the plugin from the menu. Does nothing, the hotkeys are registered in __init__()
+
+        @param arg_user_argument The argument from the plugin manager, not used
+        @return Always 0
+        '''
         del arg_user_argument # Not used but needed in prototype
         log_print(f"{_G_PLUGIN_NAME} called the run() method. This does nothing as the constructor sets up the 4 hotkeys", arg_type="INFO")
         return 0
@@ -9017,7 +10481,10 @@ class community_base_plugin_t(_ida_idaapi.plugin_t):
         return community_base_plugmod_t()
 
 def PLUGIN_ENTRY() -> _ida_idaapi.plugin_t:
-    ''' IDA calls this function to get the plugin object when it loads the plugin '''
+    ''' IDA calls this function to get the plugin object when it loads the plugin
+
+    @return The plugin object
+    '''
     if not _G_QT_IS_AVAILABLE: return community_base_plugin_t() # Headless: init() skips the plugin, so the self import below is not needed (it would execute this whole file one more time)
     import community_base as _cb # This is a hackish way to have 1 real module while IDA actually loads it both when loading plugins and later when loading it with import
     return _cb.community_base_plugin_t()
